@@ -88,7 +88,7 @@ CREATE INDEX IF NOT EXISTS idx_lines_sale ON sale_lines(sale_id);
 `;
 
 const DEFAULT_SETTINGS = {
-  shop_name: 'My Bakery',
+  shop_name: 'Ceylonin Herkut / Ceylon Delights',
   shop_address: '',
   shop_phone: '',
   shop_email: '',

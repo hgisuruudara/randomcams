@@ -343,7 +343,7 @@
     document.documentElement.dataset.theme = dev.theme;
     document.documentElement.dataset.size = dev.size;
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = dev.theme === 'dark' ? '#16130f' : dev.theme === 'contrast' ? '#000000' : '#8a4b1f';
+    if (meta) meta.content = dev.theme === 'dark' ? '#171114' : dev.theme === 'contrast' ? '#000000' : '#b0174e';
   }
 
   // ---------- install as an app (laptop) ----------
@@ -479,7 +479,8 @@
 
   // ---------- first run, sign up, sign in ----------
   const app = document.getElementById('app');
-  const shopTitle = () => (S.data && S.data.settings && S.data.settings.shop_name) || S.shopName || 'Bakery till';
+  const shopTitle = () => (S.data && S.data.settings && S.data.settings.shop_name) || S.shopName || 'Ceylon Delights';
+  const brandLogo = () => h('img', { class: 'brand-logo', src: '/brand/logo-256.webp', alt: 'Ceylonin Herkut / Ceylon Delights' });
   const linkBtn = (text, onclick) => h('button', { type: 'button', class: 'btn link', onclick }, text);
 
   function deviceBody() { return { device_id: S.deviceId, device_name: S.deviceName }; }
@@ -498,7 +499,7 @@
   // first = true creates the shop and its owner account.
   function renderSignup(first) {
     const F = makeForm([
-      ...(first ? [['shop_name', 'Shop name', { placeholder: 'e.g. Rose Lane Bakery', maxlength: 60 }, RULES.required('Shop name', 60)]] : [
+      ...(first ? [['shop_name', 'Shop name', { value: 'Ceylonin Herkut / Ceylon Delights', maxlength: 60 }, RULES.required('Shop name', 60)]] : [
         ['join_code', 'Join code', { inputmode: 'numeric', maxlength: 6, placeholder: '6 digits' }, RULES.joinCode, 'The owner finds it in Settings, under People.']]),
       ['name', 'Your name (printed on each sale you take)', { placeholder: 'e.g. Sam', maxlength: 30, autocomplete: 'given-name' }, RULES.required('Your name', 30)],
       ['username', 'Username', { placeholder: 'e.g. sam', maxlength: 30, autocapitalize: 'none', autocomplete: 'username' }, RULES.username, 'Lowercase letters and numbers. You sign in with this.'],
@@ -526,6 +527,7 @@
       } catch (e) { F.showError(e); } finally { btn.disabled = false; }
     };
     app.replaceChildren(h('form', { class: 'login', onsubmit: (e) => { e.preventDefault(); btn.click(); } },
+      brandLogo(),
       h('h1', null, first ? 'Set up your till' : 'Create your account'),
       h('p', { class: 'muted' }, first ? 'You will be the owner. Everything is saved on this laptop.' : `Join ${shopTitle()}. The owner approves new accounts.`),
       ...F.els, F.general, btn,
@@ -556,6 +558,7 @@
       } finally { btn.disabled = false; }
     };
     app.replaceChildren(h('form', { class: 'login', onsubmit: (e) => { e.preventDefault(); btn.click(); } },
+      brandLogo(),
       h('h1', { style: { textAlign: 'center' } }, shopTitle()),
       h('p', { class: 'muted', style: { textAlign: 'center' } }, 'Sign in to this device'),
       opts.info ? h('div', { class: 'goodbox' }, opts.info) : null,
@@ -587,6 +590,7 @@
       } catch (e) { F.showError(e); } finally { btn.disabled = false; }
     };
     app.replaceChildren(h('form', { class: 'login', onsubmit: (e) => { e.preventDefault(); btn.click(); } },
+      brandLogo(),
       h('h1', null, 'Forgot password'),
       h('p', { class: 'muted' }, 'Use the recovery code you wrote down when you signed up. No code? Ask the owner to set a new password for you in Settings, under People.'),
       ...F.els, F.general, btn,
@@ -621,6 +625,7 @@
     } }, k === 'del' ? 'Del' : k === 'ok' ? 'OK' : k);
     draw();
     app.replaceChildren(h('div', { class: 'login' },
+      brandLogo(),
       h('h1', { style: { textAlign: 'center' } }, shopTitle()),
       h('p', { class: 'muted', style: { textAlign: 'center' } }, 'Enter your PIN'),
       dots, msg,
@@ -669,7 +674,7 @@
     const who = h('button', { class: 'btn small', onclick: switchUser, title: 'Switch person' }, S.data.me.name);
     installBtn = h('button', { class: 'btn small primary hidden', onclick: installApp }, 'Install app');
     app.replaceChildren(h('div', { class: 'shell' },
-      h('header', { class: 'topbar' }, titleEl, statusEl, installBtn, who),
+      h('header', { class: 'topbar' }, h('img', { class: 'brand-mini', src: '/brand/logo-256.webp', alt: '' }), titleEl, statusEl, installBtn, who),
       navEl, mainEl));
     drawNav();
     updateStatus();

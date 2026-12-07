@@ -1,4 +1,4 @@
-# Bakery Till
+# Ceylonin Herkut / Ceylon Delights till
 
 An order and receipt till for a small bakery, cafe or market stall. It runs on one Windows laptop and keeps everything in one database file on that laptop. On the laptop it installs as an app with its own window and icon. Phones open it in the browser over Wi-Fi, so nothing has to be installed on them. There is no web hosting and no monthly fee, and it works with no internet connection.
 

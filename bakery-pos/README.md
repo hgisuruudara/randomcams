@@ -59,13 +59,29 @@ Prices include tax (GST or VAT). Each item can have its own tax rate, for exampl
 - Day: event or location, cash float, costs (pitch fee, fuel, ingredients), and the end-of-day close with a cash count and the difference from the expected cash. Closing saves the leftover stock and makes a backup.
 - Settings: install button, screen mode (light, dark, high contrast for sunlight), text size, printer, shop details, my account, people and approvals, devices, backup and restore.
 
-## Receipt printer (SK58)
+## Receipt printer (SK50, 40 mm paper)
 
-The receipt follows the usual cafe layout: the order number in large print, the shop details, TAX INVOICE, the items, the total including tax, the payment method and the tax included. Choose the paper width (58 mm, 80 mm or 40 mm) and the printing method per device under Settings:
+The receipt follows the usual cafe layout: the order number in large print, the shop details, TAX INVOICE, the items, the total including tax, the payment method and the tax included. The till is set up for the SK50 black-and-white thermal printer with 40 mm paper. The 58 mm and 80 mm sizes are still available for other printers.
 
-- Through the laptop (best for the SK58): pair the SK58 with the laptop in Windows Bluetooth settings. Under More Bluetooth settings, COM Ports, note the Outgoing COM port, for example COM5. Type it under Settings, Printer on the laptop, and click Test print. Any device, phone included, can then print through the laptop.
-- Print dialog: uses the Windows printer driver, if you installed one for the SK58. Set the paper to 58 mm with no margins.
+The till sends the receipt to the printer as a black-and-white picture in large bold letters, not as the printer's own small font. The letters are the same height on any paper (about 3.5 mm at Large), so narrow paper gets fewer letters per line, not smaller ones. Long item names wrap onto the next line, and an amount moves to its own line when it does not fit beside the text. There are no grey edges for the printer to turn into faint dots.
+
+Under Settings, Receipt printing, each device has these settings:
+
+- Paper roll width: 40 mm (SK50), 58 mm or 80 mm.
+- Letter size on the receipt: Normal, Large (the default) or Extra large.
+- Darkness: Normal, Dark (the default) or Darkest. Dark draws every letter in bold, and Darkest also thickens each stroke.
+- Print as: Sharp picture (the default) or Printer letters. Use Printer letters only if the picture comes out as random symbols. That mode still prints bold, double-struck and double-height.
+- Advanced: the print width in dots (256 for 40 mm paper, which prints 32 mm wide) and "Ask the printer to heat more". The heat setting makes the print darker on many small printers. Turn it off if odd symbols appear at the top of the receipt.
+
+A preview at real size shows how the receipt will look. Width test prints a frame with a mark every millimetre. All four edges of the frame should show on the paper. If the left or right edge is missing, lower the print width under Advanced in steps of 8 dots.
+
+How to connect the printer:
+
+- Through the laptop (best for the SK50): pair the printer with the laptop in Windows Bluetooth settings. Under More Bluetooth settings, COM Ports, note the Outgoing COM port, for example COM5. Type it under Settings, Printer on the laptop, and click Test print. Any device, phone included, can then print through the laptop.
+- Print dialog: uses the Windows printer driver, if you installed one. In the printer's settings choose a 40 mm paper size with no margins, and print at 100% scale, not "fit to page". If the driver has a darkness or density setting, turn it up.
 - Bluetooth and USB / serial: Edge or Chrome on the laptop connects to the printer directly.
+
+If the print is still pale, check that the paper is thermal paper and that its coated side faces the print head. Test by scratching the paper with a fingernail: the coated side turns dark. Old or cheap rolls also print pale, and so does a printer whose battery is low.
 
 ## Backup and restore
 

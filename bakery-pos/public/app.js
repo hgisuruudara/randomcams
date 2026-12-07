@@ -64,9 +64,14 @@
 
   // ---------- state ----------
   const dev = Object.assign({
-    theme: 'light', size: 'normal', printMode: 'browser', paper: '58', chars: 32,
+    theme: 'light', size: 'normal', printMode: 'browser', paper: '40', dots: 256,
+    printStyle: 'image', printSize: 'large', darkness: 'dark', heat: false,
     autoPrint: false, cut: false, sound: true,
   }, LS.get('device', {}));
+  // Devices set up before the print settings existed: keep their paper, print larger and darker.
+  if (!dev.printSize) Object.assign(dev, { printStyle: 'image', printSize: 'large', darkness: 'dark', heat: false });
+  if (!dev.dots) dev.dots = (window.Receipt.PAPER[dev.paper] || window.Receipt.PAPER['40']).dots;
+  delete dev.chars;
   const S = {
     token: LS.get('token', null),
     deviceId: LS.get('deviceId', null) || newId(),
@@ -1210,22 +1215,33 @@
     }));
     return s;
   }
-  function receiptRows(sale, copy, chars) {
-    return R.build(forPrint(sale), settings(), { chars: chars || Number(dev.chars) || 32, copy });
+  function receiptRows(sale, copy) {
+    return R.build(forPrint(sale), settings(), { copy });
   }
-  function receiptText(sale) { return R.toText(receiptRows(sale, false, 32), 32); }
+  function receiptText(sale) { return R.toText(receiptRows(sale, false), 32); }
 
+  // Print settings of this device, as the receipt code wants them.
+  function printOpts() {
+    const paper = R.PAPER[dev.paper] ? dev.paper : '40';
+    return {
+      paper, dots: Number(dev.dots) || R.PAPER[paper].dots, style: dev.printStyle, size: dev.printSize,
+      darkness: dev.darkness, heat: !!dev.heat, cut: !!dev.cut,
+    };
+  }
+  // Send a picture (canvas) or receipt rows to the printer chosen for this device.
+  async function sendToPrinter({ rows, canvas }) {
+    const P = printOpts();
+    if (dev.printMode === 'none') { toast('Printing is off on this device. Change it in Settings.'); return; }
+    if (dev.printMode === 'browser') { await R.printHtml(R.canvasToHtml(canvas || R.toCanvas(rows, P), P)); return; }
+    const bytes = canvas ? R.canvasToEscPos(canvas, P) : R.toPrinterBytes(rows, P);
+    if (dev.printMode === 'laptop') await api('POST', '/api/print', { data: b64(bytes) }, { timeout: 60000 });
+    else if (dev.printMode === 'bluetooth') await R.blePrint(bytes);
+    else if (dev.printMode === 'serial') await R.serialPrint(bytes);
+    toast('Printed', 'good');
+  }
   async function printSale(sale, copy) {
-    const W = Number(dev.chars) || 32;
-    const rows = receiptRows(sale, copy, W);
     try {
-      if (dev.printMode === 'browser') { await R.printHtml(R.toHtml(rows, W, dev.paper)); return; }
-      if (dev.printMode === 'none') { toast('Printing is off on this device. Change it in Settings.'); return; }
-      const bytes = R.toEscPos(rows, W, { cut: dev.cut });
-      if (dev.printMode === 'laptop') await api('POST', '/api/print', { data: b64(bytes) }, { timeout: 25000 });
-      else if (dev.printMode === 'bluetooth') await R.blePrint(bytes);
-      else if (dev.printMode === 'serial') await R.serialPrint(bytes);
-      toast('Printed', 'good');
+      await sendToPrinter({ rows: receiptRows(sale, copy) });
     } catch (e) {
       toast('Print failed: ' + (e.network ? 'no connection to the laptop' : e.message), 'bad');
     }
@@ -1954,8 +1970,10 @@
       draw();
       return box;
     };
-    const chars = h('input', { type: 'number', inputmode: 'numeric', value: dev.chars, min: 16, max: 64, style: { maxWidth: '120px' } });
-    chars.addEventListener('change', () => { dev.chars = Math.max(16, Math.min(64, Number(chars.value) || 32)); saveDev(); });
+    const dots = h('input', { type: 'number', inputmode: 'numeric', value: dev.dots, min: 128, max: 832, step: 8, style: { maxWidth: '120px' } });
+    const heat = h('input', { type: 'checkbox', checked: dev.heat });
+    heat.addEventListener('change', () => { dev.heat = heat.checked; saveDev(); });
+    const preview = h('div', { class: 'print-preview' });
     const autoPrint = h('input', { type: 'checkbox', checked: dev.autoPrint });
     autoPrint.addEventListener('change', () => { dev.autoPrint = autoPrint.checked; saveDev(); });
     const cut = h('input', { type: 'checkbox', checked: dev.cut });
@@ -1965,7 +1983,7 @@
     const printHelp = h('p', { class: 'small muted' });
     const drawPrintHelp = () => {
       printHelp.textContent = {
-        browser: 'Uses this device\'s print dialog. Install the printer driver on the laptop, choose the printer and set the paper to 58 mm with no margins.',
+        browser: 'Uses this device\'s print dialog. Install the printer driver on the laptop, choose the printer, set the paper size to the roll width (40 mm for the SK50) with no margins, and set the scale to 100% (not "fit to page"). If the driver has a darkness or density setting, turn it up.',
         laptop: 'Sends the receipt to the printer connected to the laptop. Works from the phone too. Set it up under "Printer on the laptop" below.',
         bluetooth: 'Connects straight to a Bluetooth (BLE) printer with Chrome. Works on the laptop. On a phone it needs a secure (https) address, so use "Through the laptop" there.',
         serial: 'For a printer that shows up as a COM or serial port (USB or paired Bluetooth). Chrome or Edge on the laptop only.',
@@ -1988,13 +2006,36 @@
       h('h3', { style: { marginTop: '16px' } }, 'Receipt printing'),
       choice('printMode', [['browser', 'Print dialog'], ['laptop', 'Through the laptop'], ['bluetooth', 'Bluetooth'], ['serial', 'USB / serial'], ['none', 'Off']], drawPrintHelp),
       printHelp,
-      h('label', null, 'Paper width'), choice('paper', [['58', '58 mm (SK58)'], ['80', '80 mm'], ['40', '40 mm']], () => { dev.chars = R.PAPER[dev.paper].chars; chars.value = dev.chars; saveDev(); }),
-      h('label', null, 'Characters per line (32 for 58 mm paper)'), chars,
+      h('label', null, 'Paper roll width'), choice('paper', [['40', '40 mm (SK50)'], ['58', '58 mm (SK58)'], ['80', '80 mm']], () => { dev.dots = R.PAPER[dev.paper].dots; dots.value = dev.dots; saveDev(); drawPreview(); }),
+      h('label', null, 'Letter size on the receipt'), choice('printSize', [['normal', 'Normal'], ['large', 'Large'], ['xlarge', 'Extra large']], drawPreview),
+      h('label', null, 'Darkness'), choice('darkness', [['normal', 'Normal'], ['dark', 'Dark'], ['darkest', 'Darkest']], drawPreview),
+      h('label', null, 'Print as'), choice('printStyle', [['image', 'Sharp picture (best)'], ['text', 'Printer letters (older printers)']], drawPreview),
+      h('p', { class: 'small muted' }, 'Sharp picture draws the receipt in large bold black letters and works on most thermal printers. Use Printer letters only if the picture comes out as random symbols.'),
+      h('details', null, h('summary', null, 'Advanced'),
+        h('label', null, 'Print width in dots (8 dots = 1 mm). 40 mm paper: 256. 58 mm: 384.'), dots,
+        h('label', { class: 'check' }, heat, 'Ask the printer to heat more (darker on many small printers; turn off if odd symbols print)')),
       h('label', { class: 'check' }, autoPrint, 'Print a receipt after every sale'),
       h('label', { class: 'check' }, cut, 'Cut the paper (only for printers with a cutter)'),
       h('div', { class: 'row', style: { marginTop: '8px' } },
         h('button', { class: 'btn', onclick: () => printSale(sample) }, 'Test print'),
-        dev.printMode === 'bluetooth' ? h('button', { class: 'btn', onclick: () => guard(() => R.bleConnect(), 'Printer connected') }, 'Connect printer') : null)));
+        h('button', { class: 'btn', onclick: () => guard(() => sendToPrinter({ canvas: R.widthTestCanvas(printOpts()) })) }, 'Width test'),
+        dev.printMode === 'bluetooth' ? h('button', { class: 'btn', onclick: () => guard(() => R.bleConnect(), 'Printer connected') }, 'Connect printer') : null),
+      h('label', null, 'Preview at real size'), preview));
+    dots.addEventListener('change', () => {
+      dev.dots = Math.max(128, Math.min(832, Math.round((Number(dots.value) || R.PAPER[dev.paper].dots) / 8) * 8));
+      dots.value = dev.dots; saveDev(); drawPreview();
+    });
+    function drawPreview() {
+      const P = printOpts();
+      const cv = P.style === 'text' ? null : R.toCanvas(receiptRows(sample, false), P);
+      if (!cv) {
+        preview.replaceChildren(h('pre', { class: 'receipt-pre' }, R.toText(receiptRows(sample, false), R.textChars(P))));
+        return;
+      }
+      cv.style.width = (cv.width / 8) + 'mm';
+      preview.replaceChildren(cv);
+    }
+    drawPreview();
 
     // --- install on the laptop ---
     page.append(h('div', { class: 'card' },
@@ -2059,7 +2100,7 @@
             target.value = v;
             await guard(() => api('PUT', '/api/settings', { printer_target: v }), 'Saved');
           } }, 'Save'),
-          h('button', { class: 'btn', onclick: () => guard(() => api('POST', '/api/print', { data: b64(R.toEscPos(R.build(sample, settings(), { chars: Number(dev.chars) || 32 }), Number(dev.chars) || 32, { cut: dev.cut })) }, { timeout: 25000 }), 'Sent to printer') }, 'Test print'))));
+          h('button', { class: 'btn', onclick: () => guard(() => api('POST', '/api/print', { data: b64(R.toPrinterBytes(receiptRows(sample, false), printOpts())) }, { timeout: 60000 }), 'Sent to printer') }, 'Test print'))));
 
       // --- people, join code, devices ---
       const staffBox = h('div', null, h('p', { class: 'muted' }, 'Loading...'));

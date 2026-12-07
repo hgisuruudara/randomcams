@@ -486,7 +486,7 @@ function printRaw(buf) {
       const tmp = path.join(os.tmpdir(), `receipt-${Date.now()}.bin`);
       fs.writeFileSync(tmp, buf);
       const cmd = target.slice(4).trim().split('{file}').join(`"${tmp}"`);
-      exec(cmd, { timeout: 20000, windowsHide: true }, (err, _out, stderr) => {
+      exec(cmd, { timeout: 60000, windowsHide: true }, (err, _out, stderr) => {
         fs.unlink(tmp, () => {});
         if (err) reject(new HttpError(500, 'Print command failed: ' + (stderr || err.message).toString().slice(0, 200)));
         else resolve();
@@ -1511,7 +1511,7 @@ route('POST', /^\/api\/restore-upload$/, async ({ req, sess }) => {
 // ---- printing on the laptop's printer ----
 route('POST', /^\/api\/print$/, async ({ req }) => {
   const b = await readJson(req);
-  const data = V.str(b.data, 'data', 'Receipt', { required: true, max: 90000, pattern: /^[A-Za-z0-9+/]+={0,2}$/, patternMsg: 'The receipt data is not valid.' });
+  const data = V.str(b.data, 'data', 'Receipt', { required: true, max: 1500000, pattern: /^[A-Za-z0-9+/]+={0,2}$/, patternMsg: 'The receipt data is not valid.' });
   const buf = Buffer.from(data, 'base64');
   if (!buf.length) V.fail('data', 'Nothing to print.');
   await printRaw(buf);

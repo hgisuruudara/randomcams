@@ -250,3 +250,7 @@ input.invalid, select.invalid, textarea.invalid { border-color: var(--bad); box-
 @media (max-width: 420px) { .brand-mini { width: 28px; height: 28px; } .topbar { gap: 6px; } }
 /* keep the order screen inside narrow phones: the category row scrolls instead */
 .pos > *, .main { min-width: 0; }
+/* receipt preview at real size (8 dots = 1 mm) */
+.print-preview { background: #fff; border: 1px dashed var(--line); padding: 8px; overflow-x: auto; display: flex; justify-content: center; }
+.print-preview canvas { image-rendering: pixelated; height: auto; box-shadow: 0 0 0 1px #ddd; }
+details summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; font-weight: 600; }

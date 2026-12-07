@@ -96,10 +96,11 @@ const DEFAULT_SETTINGS = {
   shop_address: '',
   shop_phone: '',
   shop_email: '',
-  tax_id_label: 'ABN',
+  tax_id_label: 'Business ID',
   tax_id: '',
-  tax_name: 'GST',
-  default_tax_rate: '10',
+  tax_name: 'VAT',
+  default_tax_rate: '0',
+  vat_on: '0', // add VAT to sales and print it on the receipt
   currency: '$',
   receipt_footer: 'Thank you! Please come again.',
   total_label: 'Take-Out Total',
@@ -135,6 +136,13 @@ function addColumn(db, table, col, def) {
 
 // Bring an older database (or an old backup being restored) up to date.
 function migrate(db) {
+  // Older tills started with GST and ABN. This shop is in Finland: VAT, Business ID,
+  // and VAT only when the owner turns it on (vat_on). Done once, so later choices stay.
+  if (!db.prepare("SELECT 1 FROM settings WHERE key = 'vat_setup'").get()) {
+    db.prepare("UPDATE settings SET value = 'VAT' WHERE key = 'tax_name' AND value = 'GST'").run();
+    db.prepare("UPDATE settings SET value = 'Business ID' WHERE key = 'tax_id_label' AND value = 'ABN'").run();
+    db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES ('vat_setup', '1')").run();
+  }
   // Accounts: each person signs in with a username and password.
   addColumn(db, 'staff', 'username', 'TEXT');
   addColumn(db, 'staff', 'email', 'TEXT');

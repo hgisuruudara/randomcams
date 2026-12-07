@@ -20,7 +20,7 @@
         if (v === null || v === undefined || v === false) continue;
         if (k === 'class') el.className = v;
         else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
-        else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+        else if (k.startsWith('on') && typeof v === 'function') { el.addEventListener(k.slice(2), v); if (k === 'onsubmit') el.dataset.submits = '1'; }
         else if (k === 'html') el.innerHTML = v;
         else if (['value', 'checked', 'disabled', 'selected', 'multiple'].includes(k)) el[k] = v;
         else el.setAttribute(k, v === true ? '' : v);
@@ -108,7 +108,9 @@
   function settings() { return (S.data && S.data.settings) || {}; }
   function categories() { return J(settings().categories, ['food', 'drinks', 'extras']); }
   function allergenList() { return J(settings().allergens, []); }
-  function defaultRate() { return Number(settings().default_tax_rate) || 0; }
+  function vatOn() { return settings().vat_on === '1'; }
+  function defaultRate() { return vatOn() ? Number(settings().default_tax_rate) || 0 : 0; }
+  function lineRate(r) { return !vatOn() ? 0 : r == null ? defaultRate() : r; }
   function isOwner() { return S.data && S.data.me && S.data.me.role === 'owner'; }
   function itemById(id) { return (S.data.items || []).find((i) => i.id === id); }
 
@@ -282,7 +284,14 @@
     const root = document.getElementById('modal-root');
     const box = h('div', { class: 'modal ' + (opts.cls || '') });
     const back = h('div', { class: 'backdrop' }, box);
-    back.addEventListener('click', (e) => { if (e.target === back && !opts.locked) close(); });
+    // Close by tapping outside only when the whole tap was outside the box, and never
+    // once something was typed: a press that starts in a box and ends just outside it
+    // (touch screens, the on-screen keyboard moving things) must not lose the form.
+    let downOutside = false;
+    let typed = false;
+    back.addEventListener('pointerdown', (e) => { downOutside = e.target === back; });
+    box.addEventListener('input', () => { typed = true; });
+    back.addEventListener('click', (e) => { if (e.target === back && downOutside && !typed && !opts.locked) close(); downOutside = false; });
     let closed = false;
     function close() {
       if (closed) return;
@@ -770,7 +779,7 @@
     if (same) { same.qty += 1; S.history.push(same.uid); }
     else {
       const l = { uid: newId(), kind: 'item', ref_id: item.id, name: item.name, qty: 1, base_price: item.price, unit_price: item.price,
-        addons: [], note: '', free: false, tax_rate: item.tax_rate == null ? defaultRate() : item.tax_rate, category: item.category, components: [] };
+        addons: [], note: '', free: false, tax_rate: lineRate(item.tax_rate), category: item.category, components: [] };
       lines.push(l);
       S.history.push(l.uid);
     }
@@ -784,7 +793,7 @@
     if (same) { same.qty += 1; S.history.push(same.uid); }
     else {
       const l = { uid: newId(), kind: 'deal', ref_id: deal.id, name: deal.name, qty: 1, base_price: deal.price, unit_price: deal.price,
-        addons: [], note: '', free: false, tax_rate: deal.tax_rate == null ? defaultRate() : deal.tax_rate, category: 'deal', components: deal.item_ids.slice() };
+        addons: [], note: '', free: false, tax_rate: lineRate(deal.tax_rate), category: 'deal', components: deal.item_ids.slice() };
       lines.push(l);
       S.history.push(l.uid);
     }
@@ -984,6 +993,17 @@
     if (it) { addItem(it); return true; }
     return false;
   }
+  // Enter in a text box sends its form, also in forms that have more than one box and
+  // only type="button" buttons (browsers do not do that by themselves).
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.defaultPrevented) return;
+    const t = e.target;
+    if (!t || t.tagName !== 'INPUT' || /^(checkbox|radio|button|submit|file)$/.test(t.type)) return;
+    const f = t.form;
+    if (!f || !f.dataset.submits || f.querySelector('button[type=submit], input[type=submit]')) return;
+    e.preventDefault();
+    f.requestSubmit();
+  });
   // Keyboard-style barcode scanners type fast and end with Enter.
   (function scannerListener() {
     let buf = '';
@@ -2107,21 +2127,25 @@
       const field = (k, label, attrs) => { f[k] = h('input', Object.assign({ value: st[k] || '', 'data-field': k }, attrs || {})); return h('div', null, h('label', null, label), f[k]); };
       const catsIn = h('input', { value: categories().join(', '), 'data-field': 'categories' });
       const algIn = h('textarea', { value: allergenList().join(', '), 'data-field': 'allergens' });
+      const vatBox = h('input', { type: 'checkbox', checked: st.vat_on === '1', 'data-field': 'vat_on' });
       page.append(h('div', { class: 'card' },
         h('h2', null, 'Shop and receipt'),
         field('shop_name', 'Shop name'),
         field('shop_address', 'Address'),
         h('div', { class: 'grid2' }, field('shop_phone', 'Phone'), field('shop_email', 'Email')),
-        h('div', { class: 'grid2' }, field('tax_id_label', 'Tax number label (e.g. ABN, VAT No)'), field('tax_id', 'Tax number')),
-        h('div', { class: 'grid3' }, field('tax_name', 'Tax name (GST, VAT)'), field('default_tax_rate', 'Default tax rate %', { inputmode: 'decimal' }), field('currency', 'Currency sign')),
+        h('div', { class: 'grid2' }, field('tax_id_label', 'Business number label (e.g. Business ID)'), field('tax_id', 'Business number')),
+        h('label', { class: 'check', style: { marginTop: '12px' } }, vatBox, 'Add VAT to sales and show it on the receipt'),
+        h('div', { class: 'grid3' }, field('tax_name', 'Tax name (VAT)'), field('default_tax_rate', 'VAT %', { inputmode: 'decimal' }), field('currency', 'Currency sign')),
         field('total_label', 'Total line on the receipt (e.g. Take-Out Total)'),
         field('receipt_footer', 'Message at the bottom of the receipt'),
         h('label', null, 'Categories (comma between each)'), catsIn,
         h('label', null, 'Allergen list (comma between each)'), algIn,
-        h('p', { class: 'small muted' }, 'Prices include tax. The receipt shows how much tax is inside the total.'),
+        h('p', { class: 'small muted' }, 'Prices include VAT. When VAT is ticked, new sales count VAT at this percentage and the receipt shows how much VAT is inside the total. An item or meal deal can have its own percentage in the menu. When it is not ticked, no VAT is counted or printed.'),
         h('button', { class: 'btn primary', onclick: async () => {
           const body = {};
           for (const k of Object.keys(f)) body[k] = f[k].value.trim();
+          body.vat_on = vatBox.checked ? '1' : '0';
+          if (vatBox.checked && !(Number(body.default_tax_rate) > 0)) { markField('default_tax_rate'); toast('Enter the VAT percentage, for example 14.', 'bad'); return; }
           body.categories = JSON.stringify(catsIn.value.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean));
           body.allergens = JSON.stringify(algIn.value.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean));
           if (await guard(() => api('PUT', '/api/settings', body), 'Saved')) await loadBoot();

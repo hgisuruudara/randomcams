@@ -50,7 +50,9 @@
   function build(sale, settings, opts = {}) {
     const cur = settings.currency || '$';
     const m = (c) => C.formatMoney(c, '');
-    const taxName = settings.tax_name || 'GST';
+    const taxName = settings.tax_name || 'VAT';
+    // VAT lines only when the owner turned VAT on and the sale has some.
+    const showTax = settings.vat_on === '1' && (sale.tax_total || 0) > 0;
     const rows = [];
     const push = (kind, extra) => rows.push(Object.assign({ kind }, extra || {}));
 
@@ -63,8 +65,8 @@
     if (settings.shop_address) push('center', { text: settings.shop_address });
     if (settings.shop_phone) push('center', { text: 'Phone: ' + settings.shop_phone });
     if (settings.shop_email) push('center', { text: 'Email: ' + settings.shop_email });
-    if (settings.tax_id) push('center', { text: (settings.tax_id_label || 'Tax ID') + ': ' + settings.tax_id });
-    push('center', { text: sale.refunded ? 'REFUND - TAX INVOICE' : 'TAX INVOICE' });
+    if (settings.tax_id) push('center', { text: (settings.tax_id_label || 'Business ID') + ': ' + settings.tax_id });
+    push('center', { text: sale.refunded ? 'REFUND RECEIPT' : 'RECEIPT' });
     if (opts.copy) push('center', { text: '** COPY **', bold: true });
     push('blank');
 
@@ -84,21 +86,24 @@
       const label = 'Discount' + (sale.discount_type === 'percent' ? ` ${sale.discount_value}%` : '') + (sale.discount_note ? ` (${sale.discount_note})` : '');
       push('lr', { left: label, right: '-' + m(sale.discount_amount) });
     }
-    push('lr', { left: `${settings.total_label || 'Total'} (incl ${taxName})`, right: m(sale.total) });
+    push('lr', { left: (settings.total_label || 'Total') + (showTax ? ` (incl ${taxName})` : ''), right: m(sale.total) });
     const method = (sale.payment_method || '').toUpperCase();
     if (sale.payment_method === 'cash' && sale.tendered != null) {
       push('lr', { left: 'CASH', right: m(sale.tendered) });
       push('lr', { left: 'Change', right: m(sale.change_given || 0) });
     } else {
-      push('lr', { left: method === 'MOBILE' ? 'MOBILE PAY' : method === 'CARD' ? 'EFTPOS' : method, right: m(sale.total) });
+      push('lr', { left: method === 'MOBILE' ? 'MOBILE PAY' : method === 'CARD' ? 'CARD' : method, right: m(sale.total) });
     }
-    push('blank');
-    push('lr', { left: `TOTAL INCLUDES ${taxName} OF`, right: m(sale.tax_total) });
-    const taxes = sale.taxes || [];
-    if (taxes.length > 1 || (taxes.length === 1 && taxes[0].rate === 0)) {
-      for (const t of taxes) {
-        if (t.rate === 0) push('lr', { left: `${taxName}-free sales`, right: m(t.gross), indent: 2 });
-        else push('lr', { left: `${taxName} ${t.rate}% on ${m(t.gross)}`, right: m(t.tax), indent: 2 });
+    const taxes = (sale.taxes || []).filter((t) => t.gross);
+    if (showTax) {
+      push('blank');
+      const one = taxes.length === 1 ? ` ${taxes[0].rate}%` : '';
+      push('lr', { left: `TOTAL INCLUDES ${taxName}${one} OF`, right: m(sale.tax_total) });
+      if (taxes.length > 1) {
+        for (const t of taxes) {
+          if (t.rate === 0) push('lr', { left: `${taxName}-free sales`, right: m(t.gross), indent: 2 });
+          else push('lr', { left: `${taxName} ${t.rate}% on ${m(t.gross)}`, right: m(t.tax), indent: 2 });
+        }
       }
     }
     if (sale.refunded) {

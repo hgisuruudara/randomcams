@@ -144,6 +144,10 @@ function salesWithLines(rows) {
 // ---------- sales ----------
 const METHODS = ['cash', 'card', 'mobile'];
 
+function vatOn() {
+  const r = db.prepare("SELECT value FROM settings WHERE key = 'vat_on'").get();
+  return !!r && r.value === '1';
+}
 function cleanLines(input, offline) {
   const lines = V.arr(input, 'lines', 'The order', { min: 1, max: 200 });
   return lines.map((l, i) => {
@@ -188,7 +192,7 @@ function cleanLines(input, offline) {
       addons,
       note: V.str(l.note, f, `${n} note`, { max: 120 }),
       free: V.bool(l.free, f, `${n} free`),
-      tax_rate: V.num(l.tax_rate, f, `${n} tax rate`, { min: 0, max: 100 }),
+      tax_rate: vatOn() ? V.num(l.tax_rate, f, `${n} tax rate`, { min: 0, max: 100 }) : 0, // no VAT unless turned on
       components,
       category: V.str(l.category, f, `${n} category`, { max: 30 }),
     };
@@ -951,6 +955,7 @@ const SETTING_RULES = {
     if (t.startsWith('cmd:') && !t.includes('{file}')) V.fail('printer_target', 'A printer command must include {file}.');
     return t;
   },
+  vat_on: (v) => (V.bool(v === '1' ? true : v === '0' ? false : v, 'vat_on', 'Add VAT') ? '1' : '0'),
   sound_new_order: (v) => (V.bool(v === '1' ? true : v === '0' ? false : v, 'sound_new_order', 'Sound') ? '1' : '0'),
 };
 route('PUT', /^\/api\/settings$/, async ({ req, sess }) => {
@@ -966,6 +971,8 @@ route('PUT', /^\/api\/settings$/, async ({ req, sess }) => {
     const used = db.prepare('SELECT DISTINCT category FROM items WHERE active = 1').all().map((r) => r.category).filter((c) => !cats.includes(c));
     if (used.length) V.fail('categories', `Items still use the category "${used[0]}". Move them first.`);
   }
+  const cur = (k) => (clean[k] !== undefined ? clean[k] : (db.prepare('SELECT value FROM settings WHERE key = ?').get(k) || {}).value);
+  if (cur('vat_on') === '1' && !(Number(cur('default_tax_rate')) > 0)) V.fail('default_tax_rate', 'Enter the VAT percentage, for example 14.');
   tx(db, () => { for (const [k, v] of Object.entries(clean)) setSetting(k, v); });
   broadcast('settings');
   return getSettings();

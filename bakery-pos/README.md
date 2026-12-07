@@ -47,7 +47,7 @@ The laptop runs a small server (`server\server.js`) that saves each sale to the 
 
 Order numbers start at 1 for each selling day and come only from the laptop, so they never repeat within a day. Closing the day (Day screen) resets the numbers, and the next sale opens a new day. If the phone loses the Wi-Fi link, it keeps taking sales, saves them on the phone and gives the customer a short number such as B1 (B is the phone's register letter). When the link is back it sends them to the laptop without any action from you. The page must stay open on the phone while the link is down. A phone that reloads the page while the laptop is out of reach cannot open the till until the link returns.
 
-Prices include tax (GST or VAT). Each item can have its own tax rate, for example 0% for basic food, and the receipt and the tax report show the tax per rate.
+Prices include VAT. VAT is off until the owner ticks "Add VAT to sales and show it on the receipt" under Settings, Shop and receipt, and enters the VAT percentage. While it is off, new sales count no VAT and the receipt prints no VAT lines. While it is on, the receipt shows the total "(incl VAT)" and a line such as "TOTAL INCLUDES VAT 14% OF" (with your percentage) and the amount, and the tax report shows VAT per rate. Each item or meal deal can have its own percentage. Tills set up earlier with GST and ABN move to VAT and Business ID once, with VAT off.
 
 ## Screens
 
@@ -61,7 +61,7 @@ Prices include tax (GST or VAT). Each item can have its own tax rate, for exampl
 
 ## Receipt printer (SK50, 40 mm paper)
 
-The receipt follows the usual cafe layout: the logo, "Your order number is" and the order number in large print between dashed lines, the shop details, TAX INVOICE, the order and register number with the date, the items, Subtotal, the total including tax, the payment method and the tax included. A receipt gets longer with each item, as on any till roll. The till is set up for the SK50 black-and-white thermal printer with 40 mm paper. The 58 mm and 80 mm sizes are still available for other printers.
+The receipt follows the usual cafe layout: the logo, "Your order number is" and the order number in large print between dashed lines, the shop details, RECEIPT, the order and register number with the date, the items, Subtotal, the total, the payment method and, when VAT is on, the VAT included. A receipt gets longer with each item, as on any till roll. The till is set up for the SK50 black-and-white thermal printer with 40 mm paper. The 58 mm and 80 mm sizes are still available for other printers.
 
 The till sends the receipt to the printer as a black-and-white picture, not as the printer's own small font. The letters are typewriter style in fixed columns, so all amounts line up on the right, and each letter is the same size on any paper (about 3.25 mm tall at Large). On 40 mm paper a line holds 23 letters at Large. A long item name wraps inside the space left of the amount, and the amount goes on its last line. There are no grey edges for the printer to turn into faint dots.
 
@@ -86,7 +86,7 @@ If the print is still pale, check that the paper is thermal paper and that its c
 
 ## Deleting mistaken or test orders
 
-To delete one order, open it under Sales (or tap Delete this order on the receipt right after the sale), choose or type a reason, and have an owner type their PIN. Staff can start the deletion, but it only goes through with an owner's PIN. The items go back in stock unless you untick the box. If it was the last order of the day, its order number is used again for the next order. Use Refund instead when a customer paid and gets the money back, so the refund stays in the reports.
+To delete one order, open it under Sales (or tap Delete this order on the receipt right after the sale), choose or type a reason, and have an owner type their PIN. Staff can start the deletion, but it only goes through with an owner's PIN. The items go back in stock unless you untick the box. If it was the last order of the day, its order number is used again for the next order. Use Refund instead when a customer paid and gets the money back, so the refund stays in the reports. Press Enter or tap Delete order after typing the PIN. Once something is typed in a box like this, tapping outside it no longer closes it; use Close.
 
 To start fresh, for example after practising, an owner goes to Settings, Delete test or mistaken sales. Clear today's sales deletes the open day's sales and restarts the order numbers at 1. Clear all sales and start fresh deletes every sale, closed day and cost, so order and invoice numbers start again at 1. The menu, stock, people and settings stay. Both need the owner's password and the word RESET typed in. A backup is made first, so a reset can be undone with Restore.
 

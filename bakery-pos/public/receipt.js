@@ -55,11 +55,12 @@
     const push = (kind, extra) => rows.push(Object.assign({ kind }, extra || {}));
 
     push('rule');
-    push('center', { text: 'Your order number is', size: 2 });
+    push('center', { text: 'Order number', bold: true });
     push('big', { text: String(sale.order_no == null ? '?' : sale.order_no) });
     if (sale.customer_name) push('center', { text: sale.customer_name, size: 2, bold: true });
     push('rule');
-    push('center', { text: 'Welcome to ' + (settings.shop_name || ''), bold: true });
+    // The logo already shows the shop name, so this line is left out when the logo prints.
+    push('center', { text: 'Welcome to ' + (settings.shop_name || ''), bold: true, shop: true });
     if (settings.shop_address) push('center', { text: settings.shop_address });
     if (settings.shop_phone) push('center', { text: 'Phone: ' + settings.shop_phone });
     if (settings.shop_email) push('center', { text: settings.shop_email });
@@ -79,21 +80,21 @@
       if (l.note) push('text', { text: '* ' + l.note, indent: 2 });
     }
     push('blank');
-    push('lr', { left: 'Subtotal', right: m(sale.subtotal) });
-    if (sale.discount_amount) {
+    if (sale.discount_amount) { // a subtotal only says something new when there is a discount
+      push('lr', { left: 'Subtotal', right: m(sale.subtotal) });
       const label = 'Discount' + (sale.discount_type === 'percent' ? ` ${sale.discount_value}%` : '') + (sale.discount_note ? ` (${sale.discount_note})` : '');
       push('lr', { left: label, right: '-' + m(sale.discount_amount) });
     }
-    push('lr', { left: `${settings.total_label || 'Total'} (incl ${taxName})`, right: cur + m(sale.total), bold: true });
+    push('lr', { left: settings.total_label || 'Total', right: cur + m(sale.total), bold: true });
     const method = (sale.payment_method || '').toUpperCase();
     if (sale.payment_method === 'cash' && sale.tendered != null) {
       push('lr', { left: 'CASH', right: m(sale.tendered) });
       push('lr', { left: 'Change', right: m(sale.change_given || 0) });
     } else {
-      push('lr', { left: method === 'MOBILE' ? 'MOBILE PAY' : method === 'CARD' ? 'CARD (EFTPOS)' : method, right: m(sale.total) });
+      push('lr', { left: method === 'MOBILE' ? 'MOBILE PAY' : method === 'CARD' ? 'CARD' : method, right: m(sale.total) });
     }
     push('blank');
-    push('lr', { left: `TOTAL INCLUDES ${taxName} OF`, right: m(sale.tax_total) });
+    push('lr', { left: `Incl. ${taxName}`, right: m(sale.tax_total) });
     const taxes = sale.taxes || [];
     if (taxes.length > 1 || (taxes.length === 1 && taxes[0].rate === 0)) {
       for (const t of taxes) {
@@ -137,8 +138,12 @@
       return [...wrap(r.left, W), ' '.repeat(Math.max(0, W - right.length)) + right];
     }
     const ind = r.indent || 0;
-    const lines = wrap(r.left, Math.max(6, W - right.length - 1));
-    return lines.map((l, i) => (i === 0 ? l + ' '.repeat(Math.max(1, W - l.length - right.length)) + right : ' '.repeat(ind) + l));
+    const first = wrap(r.left, W);
+    const lines = first.length > 1 ? [first[0], ...wrap(first.slice(1).join(' '), W - ind).map((l) => ' '.repeat(ind) + l)] : first;
+    const last = lines[lines.length - 1];
+    if (last.length + 1 + right.length <= W) lines[lines.length - 1] = last + ' '.repeat(W - last.length - right.length) + right;
+    else lines.push(' '.repeat(Math.max(0, W - right.length)) + right);
+    return lines;
   }
   // Lines of at most W characters: { t, align, bold, tall, big }
   function textLines(rows, W) {
@@ -207,13 +212,13 @@
       while (size > 14 && width(t, size, bold) > inner) size -= 1;
       ops.push({ t, px: size, bold, x, align, y });
     };
-    const longestWord = (t, px, bold) => Math.max(0, ...String(t).split(/\s+/).map((w) => width(w, px, bold)));
     const step = (px) => { y += Math.round(px * 1.25); };
     const indentPx = (n) => Math.round(n * base * 0.5);
 
     for (const r of rows) {
+      if (r.shop && ops.length && ops[0].logo) continue;
       if (r.kind === 'rule') { ops.push({ rule: true, y: y + 5 }); y += 14; continue; }
-      if (r.kind === 'blank') { y += Math.round(base * 0.6); continue; }
+      if (r.kind === 'blank') { y += Math.round(base * 0.4); continue; }
       if (r.kind === 'big') {
         let px = Math.round(base * 3.4);
         while (px > base && width(r.text, px, true) > inner) px -= 2;
@@ -235,20 +240,22 @@
         const right = String(r.right || '');
         const rw = width(right, base, r.bold);
         const gap = Math.round(base * 0.5);
-        const room = inner - rw - gap;
         // Amount on its own line when the text would not fit beside it without breaking words.
-        if ((r.split && width(r.left, base, r.bold) + gap + rw > inner) || longestWord(r.left, base, r.bold) > room) {
+        if (r.split && width(r.left, base, r.bold) + gap + rw > inner) {
           for (const l of wrapPx(r.left, base, r.bold, inner)) { line(l, base, r.bold, side, 'left'); step(base); }
           line(right, base, r.bold, W - side, 'right'); step(base);
           continue;
         }
+        // The text uses the full width; the amount goes at the end of its last line,
+        // or on a line of its own when there is no room left there.
         const ind = indentPx(r.indent || 0);
-        const lines = wrapPx(r.left, base, r.bold, room);
-        lines.forEach((l, i) => {
-          line(l, base, r.bold, side + (i ? ind : 0), 'left');
-          if (i === 0) line(right, base, r.bold, W - side, 'right');
-          step(base);
-        });
+        const first = wrapPx(r.left, base, r.bold, inner);
+        const lines = first.length > 1 ? [first[0], ...wrapPx(first.slice(1).join(' '), base, r.bold, inner - ind)] : first;
+        lines.forEach((l, i) => { line(l, base, r.bold, side + (i ? ind : 0), 'left'); if (i < lines.length - 1) step(base); });
+        const lastX = side + (lines.length > 1 ? ind : 0) + width(lines[lines.length - 1], base, r.bold);
+        if (lastX + gap + rw > W - side) step(base);
+        line(right, base, r.bold, W - side, 'right');
+        step(base);
       }
     }
     const H = Math.ceil(y + 10);
@@ -427,8 +434,8 @@
   function toPrinterBytes(rows, o) {
     if (o.style !== 'text') return canvasToEscPos(toCanvas(rows, o), o);
     // Printer letters: the logo still goes on top as a picture, if one is wanted.
-    const text = toEscPosText(rows, o);
-    if (!LOGO_SIZE[o.logo] || !logoImg) return text;
+    if (!LOGO_SIZE[o.logo] || !logoImg) return toEscPosText(rows, o);
+    const text = toEscPosText(rows.filter((r) => !r.shop), o); // the logo shows the shop name
     const pic = canvasToEscPos(toCanvas([], o), Object.assign({}, o, { cut: false, noFeed: true }));
     const out = new Uint8Array(pic.length + text.length);
     out.set(pic, 0);

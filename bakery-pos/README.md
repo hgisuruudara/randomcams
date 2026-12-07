@@ -61,7 +61,7 @@ Prices include tax (GST or VAT). Each item can have its own tax rate, for exampl
 
 ## Receipt printer (SK50, 40 mm paper)
 
-The receipt follows the usual cafe layout: the order number in large print, the shop details, TAX INVOICE, the items, the total including tax, the payment method and the tax included. The till is set up for the SK50 black-and-white thermal printer with 40 mm paper. The 58 mm and 80 mm sizes are still available for other printers.
+The receipt follows the usual cafe layout: the order number in large print, the shop details, TAX INVOICE, the items, the total, the payment method and the tax included. It is kept short for narrow paper. Item names use the full width with the amount at the end of the last line, the shop name is left out when the logo prints (the logo shows it), and Subtotal only appears when there is a discount. A receipt still gets longer with each item, as on any till roll. The till is set up for the SK50 black-and-white thermal printer with 40 mm paper. The 58 mm and 80 mm sizes are still available for other printers.
 
 The till sends the receipt to the printer as a black-and-white picture in large bold letters, not as the printer's own small font. The letters are the same height on any paper (about 3.5 mm at Large), so narrow paper gets fewer letters per line, not smaller ones. Long item names wrap onto the next line, and an amount moves to its own line when it does not fit beside the text. There are no grey edges for the printer to turn into faint dots.
 

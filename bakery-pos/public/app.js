@@ -1,0 +1,1930 @@
+// Bakery till: browser app for the laptop and the phone.
+(function () {
+  'use strict';
+  const C = window.PosCalc;
+  const R = window.Receipt;
+
+  // ---------- tiny helpers ----------
+  // Let append() and replaceChildren() take arrays and skip null/false,
+  // so views can write "cond ? node : null".
+  for (const name of ['append', 'replaceChildren']) {
+    const orig = Element.prototype[name];
+    Element.prototype[name] = function (...kids) {
+      return orig.apply(this, kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
+    };
+  }
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+        else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+        else if (k === 'html') el.innerHTML = v;
+        else if (['value', 'checked', 'disabled', 'selected', 'multiple'].includes(k)) el[k] = v;
+        else el.setAttribute(k, v === true ? '' : v);
+      }
+    }
+    const add = (k) => {
+      if (k === null || k === undefined || k === false) return;
+      if (Array.isArray(k)) k.forEach(add);
+      else el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+    };
+    kids.forEach(add);
+    return el;
+  }
+  const LS = {
+    get(k, d) { try { const v = localStorage.getItem('till.' + k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } },
+    set(k, v) { try { localStorage.setItem('till.' + k, JSON.stringify(v)); } catch (_) { /* full */ } },
+    del(k) { localStorage.removeItem('till.' + k); },
+  };
+  function newId() {
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b); // works on plain http, unlike randomUUID
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const x = [...b].map((n) => n.toString(16).padStart(2, '0')).join('');
+    return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+  }
+  function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
+  const pad2 = (n) => String(n).padStart(2, '0');
+  function localDate(d = new Date()) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
+  function timeOf(iso) { const d = new Date(iso); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; }
+  function niceDate(ymd) {
+    if (!ymd) return '';
+    const d = new Date(ymd + 'T12:00:00');
+    return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  }
+  function minsSince(iso) { return Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000)); }
+  function b64(bytes) { let s = ''; for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]); return btoa(s); }
+  const money = (c) => C.formatMoney(c, cur());
+  const cur = () => (S.data && S.data.settings && S.data.settings.currency) || '$';
+  const moneyInput = (cents) => (cents == null || cents === '' ? '' : (cents / 100).toFixed(2));
+  const J = (s, d) => { try { return JSON.parse(s); } catch (_) { return d; } };
+
+  // ---------- state ----------
+  const dev = Object.assign({
+    theme: 'light', size: 'normal', printMode: 'browser', paper: '58', chars: 32,
+    autoPrint: false, cut: false, sound: true,
+  }, LS.get('device', {}));
+  const S = {
+    token: LS.get('token', null),
+    deviceId: LS.get('deviceId', null) || newId(),
+    deviceName: LS.get('deviceName', null),
+    data: LS.get('cache', null),
+    online: false,
+    view: LS.get('view', 'order'),
+    cart: LS.get('cart', null) || newCart(),
+    history: [],
+    outbox: LS.get('outbox', []),
+    failed: LS.get('failed', []),
+    localSales: LS.get('localSales', []), // offline sales this device made, for the queue and receipts
+    offlineSeq: LS.get('offlineSeq', { key: '', n: 0 }),
+    queue: [],
+    cat: 'all',
+    search: '',
+    soldOutMode: false,
+    myRecent: new Set(),
+    es: null,
+  };
+  LS.set('deviceId', S.deviceId);
+  if (!S.deviceName) {
+    S.deviceName = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 'Phone' : 'Laptop';
+    LS.set('deviceName', S.deviceName);
+  }
+  function newCart() { return { lines: [], discount: null, customer: '' }; }
+  function saveCart() { LS.set('cart', S.cart); }
+  function saveDev() { LS.set('device', dev); }
+
+  function settings() { return (S.data && S.data.settings) || {}; }
+  function categories() { return J(settings().categories, ['food', 'drinks', 'extras']); }
+  function allergenList() { return J(settings().allergens, []); }
+  function defaultRate() { return Number(settings().default_tax_rate) || 0; }
+  function isOwner() { return S.data && S.data.me && S.data.me.role === 'owner'; }
+  function itemById(id) { return (S.data.items || []).find((i) => i.id === id); }
+
+  // ---------- network ----------
+  async function api(method, path, body, opts = {}) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), opts.timeout || 8000);
+    let res;
+    try {
+      const isRaw = body instanceof Blob || body instanceof ArrayBuffer;
+      res = await fetch(path, {
+        method,
+        headers: Object.assign({ 'x-token': S.token || '' }, isRaw ? { 'Content-Type': 'application/octet-stream' } : { 'Content-Type': 'application/json' }),
+        body: body === undefined ? undefined : isRaw ? body : JSON.stringify(body),
+        signal: ctrl.signal,
+        cache: 'no-store',
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      setOnline(false);
+      const err = new Error('No connection to the laptop.');
+      err.network = true;
+      throw err;
+    }
+    clearTimeout(timer);
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* not json */ }
+    setOnline(true);
+    if (res.status === 401 && !opts.noAuthRedirect) { signOutLocal(); }
+    if (!res.ok) {
+      const err = new Error((data && data.error) || `Error ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function setOnline(v) {
+    if (S.online === v) return;
+    S.online = v;
+    updateStatus();
+    if (v) flushOutbox();
+  }
+
+  async function loadBoot() {
+    const d = await api('GET', '/api/bootstrap');
+    S.data = d;
+    LS.set('cache', d);
+    applyTheme();
+    rememberOfflineKey();
+  }
+  const reloadBoot = debounce(async () => {
+    try { await loadBoot(); refreshView('data'); } catch (_) { /* offline */ }
+  }, 150);
+
+  function connectStream() {
+    if (S.es) S.es.close();
+    const es = new EventSource('/api/stream?token=' + encodeURIComponent(S.token));
+    S.es = es;
+    es.onopen = () => { setOnline(true); reloadBoot(); refreshQueue(); };
+    es.onerror = () => {
+      setOnline(false);
+      // EventSource retries by itself; if the token became invalid, check once.
+      if (es.readyState === EventSource.CLOSED) setTimeout(connectStream, 3000);
+    };
+    es.onmessage = (ev) => {
+      let m;
+      try { m = JSON.parse(ev.data); } catch (_) { return; }
+      setOnline(true);
+      if (m.topic === 'reload') { location.reload(); return; }
+      if (m.topic === 'menu' || m.topic === 'settings' || m.topic === 'day') reloadBoot();
+      if (m.topic === 'sales' || m.topic === 'day') {
+        if (m.event === 'new' && !S.myRecent.has(m.id)) beep();
+        refreshQueue();
+        refreshView('sales');
+      }
+    };
+  }
+
+  // ---------- offline outbox ----------
+  function saveOutbox() { LS.set('outbox', S.outbox); updateStatus(); }
+  function queueOp(op) { S.outbox.push(op); saveOutbox(); }
+  async function flushOutbox() {
+    if (S.flushing || !S.outbox.length) return;
+    S.flushing = true;
+    let sent = 0;
+    try {
+      while (S.outbox.length) {
+        const op = S.outbox[0];
+        try {
+          if (op.kind === 'sale') {
+            const r = await api('POST', '/api/sales', op.body, { timeout: 10000 });
+            S.localSales = S.localSales.filter((s) => s.id !== op.body.id);
+            LS.set('localSales', S.localSales);
+            if (r && r.sale) S.myRecent.add(r.sale.id);
+          } else if (op.kind === 'status') {
+            await api('POST', `/api/sales/${op.id}/status`, { status: op.status });
+          }
+          sent++;
+        } catch (e) {
+          if (e.network || e.status === 401 || e.status >= 500) break;
+          // The laptop refused it. Keep a copy so the sale is never lost.
+          S.failed.push({ op, error: e.message, at: new Date().toISOString() });
+          LS.set('failed', S.failed);
+          toast('A saved sale could not be sent: ' + e.message, 'bad');
+        }
+        S.outbox.shift();
+        saveOutbox();
+      }
+    } finally {
+      S.flushing = false;
+      updateStatus();
+    }
+    if (sent) { toast(`Sent ${sent} saved ${sent === 1 ? 'change' : 'changes'} to the laptop`, 'good'); refreshQueue(); refreshView('sales'); }
+  }
+  setInterval(() => { if (S.token && S.outbox.length) flushOutbox(); }, 8000);
+  setInterval(async () => {
+    // a light check so the online badge is honest even without events
+    if (!S.token) return;
+    try { await api('GET', '/api/status', undefined, { timeout: 4000, noAuthRedirect: true }); } catch (_) { /* offline */ }
+  }, 15000);
+  window.addEventListener('online', () => flushOutbox());
+
+  function rememberOfflineKey() {
+    const key = S.data && S.data.day ? 'day' + S.data.day.id : 'date' + localDate();
+    if (S.offlineSeq.key !== key) { S.offlineSeq = { key, n: 0 }; LS.set('offlineSeq', S.offlineSeq); }
+  }
+  function nextOfflineLabel() {
+    const reg = (S.data && S.data.device && S.data.device.reg_no) || 1;
+    const letter = String.fromCharCode(64 + (((reg - 1) % 26) + 1));
+    S.offlineSeq.n += 1;
+    LS.set('offlineSeq', S.offlineSeq);
+    return letter + S.offlineSeq.n;
+  }
+
+  // ---------- UI feedback ----------
+  function toast(msg, kind) {
+    const root = document.getElementById('toast-root');
+    const t = h('div', { class: 'toast ' + (kind || '') }, msg);
+    root.append(t);
+    setTimeout(() => t.remove(), kind === 'bad' ? 5000 : 2600);
+  }
+  let audioCtx = null;
+  document.addEventListener('pointerdown', () => {
+    if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (_) { /* none */ } }
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  }, { passive: true });
+  function beep() {
+    if (!dev.sound || !audioCtx) return;
+    const t0 = audioCtx.currentTime;
+    [0, 0.18, 0.36].forEach((d, i) => {
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.frequency.value = [880, 1175, 1568][i];
+      g.gain.setValueAtTime(0.0001, t0 + d);
+      g.gain.exponentialRampToValueAtTime(0.4, t0 + d + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + 0.16);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(t0 + d); o.stop(t0 + d + 0.18);
+    });
+    if (navigator.vibrate) navigator.vibrate(200);
+  }
+
+  function modal(build, opts = {}) {
+    const root = document.getElementById('modal-root');
+    const box = h('div', { class: 'modal ' + (opts.cls || '') });
+    const back = h('div', { class: 'backdrop' }, box);
+    back.addEventListener('click', (e) => { if (e.target === back && !opts.locked) close(); });
+    let closed = false;
+    function close() {
+      if (closed) return;
+      closed = true;
+      back.remove();
+      if (opts.onClose) opts.onClose();
+    }
+    root.append(back);
+    build(box, close);
+    return { close, box };
+  }
+  function head(title, close) {
+    return h('div', { class: 'modal-head' }, h('h2', null, title), close ? h('button', { class: 'btn small', onclick: close }, 'Close') : null);
+  }
+  function confirmBox(message, { ok = 'Yes', cancel = 'No, go back', danger = true, detail } = {}) {
+    return new Promise((resolve) => {
+      let answered = false;
+      modal((box, close) => {
+        box.append(
+          h('h2', null, message),
+          detail ? h('p', { class: 'muted' }, detail) : null,
+          h('div', { class: 'grid2', style: { marginTop: '14px' } },
+            h('button', { class: 'btn big', onclick: () => { answered = true; close(); resolve(false); } }, cancel),
+            h('button', { class: 'btn big ' + (danger ? 'danger solid' : 'primary'), onclick: () => { answered = true; close(); resolve(true); } }, ok)),
+        );
+      }, { onClose: () => { if (!answered) resolve(false); } });
+    });
+  }
+  function promptBox(title, { label, value = '', placeholder = '', ok = 'Save', inputmode } = {}) {
+    return new Promise((resolve) => {
+      let done = false;
+      modal((box, close) => {
+        const inp = h('input', { value, placeholder, inputmode });
+        const finish = () => { done = true; close(); resolve(inp.value); };
+        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(); });
+        box.append(head(title), label ? h('label', null, label) : null, inp,
+          h('div', { class: 'grid2', style: { marginTop: '14px' } },
+            h('button', { class: 'btn big', onclick: () => { done = true; close(); resolve(null); } }, 'Cancel'),
+            h('button', { class: 'btn big primary', onclick: finish }, ok)));
+        setTimeout(() => inp.focus(), 50);
+      }, { onClose: () => { if (!done) resolve(null); } });
+    });
+  }
+  async function guard(fn, okMsg) {
+    try {
+      const r = await fn();
+      if (okMsg) toast(okMsg, 'good');
+      return r;
+    } catch (e) {
+      toast(e.network ? 'No connection to the laptop. Try again when the link is back.' : e.message, 'bad');
+      return undefined;
+    }
+  }
+
+  function applyTheme() {
+    document.documentElement.dataset.theme = dev.theme;
+    document.documentElement.dataset.size = dev.size;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.content = dev.theme === 'dark' ? '#16130f' : dev.theme === 'contrast' ? '#000000' : '#8a4b1f';
+  }
+
+  // ---------- first run, sign in ----------
+  const app = document.getElementById('app');
+
+  function renderSetup() {
+    const f = { shop: h('input', { placeholder: 'e.g. Rose Lane Bakery' }), name: h('input', { placeholder: 'Your first name' }),
+      pin: h('input', { inputmode: 'numeric', type: 'password', placeholder: '4 to 8 digits' }), pin2: h('input', { inputmode: 'numeric', type: 'password' }),
+      sample: h('input', { type: 'checkbox', checked: true }) };
+    const err = h('div');
+    app.replaceChildren(h('div', { class: 'login' },
+      h('h1', null, 'Set up your till'),
+      h('p', { class: 'muted' }, 'This runs once. Everything is saved on this laptop.'),
+      h('label', null, 'Shop name'), f.shop,
+      h('label', null, 'Your name (shown on each sale you take)'), f.name,
+      h('label', null, 'Choose a PIN'), f.pin,
+      h('label', null, 'Type the PIN again'), f.pin2,
+      h('label', { class: 'check' }, f.sample, 'Add a sample bakery menu to try things out'),
+      err,
+      h('button', { class: 'btn primary big block', style: { marginTop: '14px' }, onclick: async () => {
+        err.replaceChildren();
+        if (f.pin.value !== f.pin2.value) { err.append(h('div', { class: 'badbox' }, 'The two PINs do not match.')); return; }
+        try {
+          await api('POST', '/api/setup', { shop_name: f.shop.value, owner_name: f.name.value, pin: f.pin.value, sample: f.sample.checked }, { noAuthRedirect: true });
+          await doLogin(f.pin.value);
+        } catch (e) { err.append(h('div', { class: 'badbox' }, e.message)); }
+      } }, 'Start'),
+    ));
+  }
+
+  async function doLogin(pin) {
+    const r = await api('POST', '/api/login', { pin, device_id: S.deviceId, device_name: S.deviceName }, { noAuthRedirect: true });
+    S.token = r.token;
+    LS.set('token', r.token);
+    await loadBoot();
+    connectStream();
+    renderApp();
+    flushOutbox();
+  }
+
+  function renderLogin(message) {
+    let pin = '';
+    const dots = h('div', { class: 'pindots' });
+    const msg = h('div', { style: { minHeight: '48px' } }, message ? h('div', { class: 'badbox' }, message) : null);
+    const devName = h('input', { value: S.deviceName });
+    devName.addEventListener('change', () => { S.deviceName = devName.value.trim() || S.deviceName; LS.set('deviceName', S.deviceName); });
+    const draw = () => dots.replaceChildren(...Array.from({ length: Math.max(4, pin.length) }, (_, i) => h('span', { class: i < pin.length ? 'f' : '' })));
+    const submit = async () => {
+      if (pin.length < 4) return;
+      const p = pin;
+      pin = ''; draw();
+      try { await doLogin(p); } catch (e) { msg.replaceChildren(h('div', { class: 'badbox' }, e.network ? 'Cannot reach the laptop. Check the Wi-Fi.' : e.message)); }
+    };
+    const key = (k) => h('button', { class: 'btn', onclick: () => {
+      if (k === 'del') pin = pin.slice(0, -1);
+      else if (k === 'ok') return submit();
+      else if (pin.length < 8) pin += k;
+      draw();
+    } }, k === 'del' ? 'Del' : k === 'ok' ? 'OK' : k);
+    draw();
+    app.replaceChildren(h('div', { class: 'login' },
+      h('h1', { style: { textAlign: 'center' } }, (S.data && S.data.settings && S.data.settings.shop_name) || 'Bakery till'),
+      h('p', { class: 'muted', style: { textAlign: 'center' } }, 'Enter your PIN'),
+      dots, msg,
+      h('div', { class: 'pinpad' }, ...['1', '2', '3', '4', '5', '6', '7', '8', '9', 'del', '0', 'ok'].map(key)),
+      h('label', { style: { marginTop: '24px' } }, 'Name of this device'), devName,
+    ));
+    const onKey = (e) => {
+      if (!document.body.contains(dots)) { document.removeEventListener('keydown', onKey); return; }
+      if (/^\d$/.test(e.key) && pin.length < 8) { pin += e.key; draw(); }
+      else if (e.key === 'Backspace') { pin = pin.slice(0, -1); draw(); }
+      else if (e.key === 'Enter') submit();
+    };
+    document.addEventListener('keydown', onKey);
+  }
+
+  function signOutLocal() {
+    S.token = null;
+    LS.del('token');
+    if (S.es) { S.es.close(); S.es = null; }
+    renderLogin();
+  }
+
+  // ---------- app shell ----------
+  const ICONS = {
+    order: '<path d="M4 6h16M4 12h16M4 18h10" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>',
+    queue: '<rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M7 9h10M7 13h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+    sales: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/><path d="M9 8h6M9 12h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+    reports: '<path d="M4 20V10M10 20V4M16 20v-7M21 20H3" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>',
+    menu: '<circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2" fill="none"/><path d="M9 10c1-2 5-2 6 0M9 14h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>',
+    day: '<rect x="3" y="5" width="18" height="16" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M3 10h18M8 3v4M16 3v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+    settings: '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  };
+  const VIEWS = [
+    ['order', 'Order'], ['queue', 'Queue'], ['sales', 'Sales'], ['reports', 'Reports'],
+    ['menu', 'Menu'], ['day', 'Day'], ['settings', 'Settings'],
+  ];
+  let statusEl, mainEl, navEl, titleEl;
+
+  function renderApp() {
+    applyTheme();
+    statusEl = h('span', { class: 'status' });
+    titleEl = h('div', { class: 'title grow' });
+    mainEl = h('main', { class: 'main' });
+    navEl = h('nav', { class: 'nav' });
+    const who = h('button', { class: 'btn small', onclick: switchUser, title: 'Switch person' }, S.data.me.name);
+    app.replaceChildren(h('div', { class: 'shell' },
+      h('header', { class: 'topbar' }, titleEl, statusEl, who),
+      navEl, mainEl));
+    drawNav();
+    updateStatus();
+    show(S.view);
+  }
+  function drawNav() {
+    const openCount = S.queue.filter((s) => s.status === 'open').length;
+    navEl.replaceChildren(...VIEWS.map(([k, label]) => h('button', {
+      class: S.view === k ? 'active' : '', onclick: () => show(k),
+    }, h('span', { html: `<svg viewBox="0 0 24 24">${ICONS[k]}</svg>` }), label,
+    k === 'queue' && openCount ? h('span', { class: 'badge' }, openCount) : null)));
+  }
+  function updateStatus() {
+    if (!statusEl) return;
+    const waiting = S.outbox.length;
+    statusEl.className = 'status ' + (S.online ? 'online' : 'offline');
+    statusEl.textContent = S.online ? (waiting ? `Sending ${waiting}` : 'Connected') : (waiting ? `Offline, ${waiting} to send` : 'Offline');
+    if (titleEl && S.data) {
+      const day = S.data.day;
+      const ev = day && day.event_id ? (S.data.events || []).find((e) => e.id === day.event_id) : null;
+      titleEl.textContent = S.data.settings.shop_name + (ev ? ' · ' + ev.name : '');
+    }
+  }
+  async function switchUser() {
+    if (!(await confirmBox('Lock the till and switch person?', { ok: 'Lock', danger: false }))) return;
+    try { await api('POST', '/api/logout'); } catch (_) { /* offline is fine */ }
+    signOutLocal();
+  }
+  function show(view) {
+    if (!VIEWS.find((v) => v[0] === view)) view = 'order';
+    S.view = view;
+    LS.set('view', view);
+    drawNav();
+    mainEl.replaceChildren();
+    mainEl.scrollTop = 0;
+    const fn = { order: viewOrder, queue: viewQueue, sales: viewSales, reports: viewReports, menu: viewMenu, day: viewDay, settings: viewSettings }[view];
+    fn(mainEl);
+  }
+  // Called when data changes. Order view updates in place so typing is not lost.
+  function refreshView(reason) {
+    if (!mainEl || !S.data) return;
+    updateStatus();
+    if (S.view === 'order') { if (orderUi) { orderUi.drawCats(); orderUi.drawTiles(); orderUi.drawCart(); } return; }
+    if (document.querySelector('.backdrop')) return; // do not disturb an open form
+    const a = document.activeElement;
+    if (a && mainEl.contains(a) && /INPUT|SELECT|TEXTAREA/.test(a.tagName)) return;
+    if (S.view === 'queue') return drawQueue();
+    if (reason === 'sales' && !['sales', 'reports', 'day'].includes(S.view)) return;
+    const st = mainEl.scrollTop;
+    show(S.view);
+    mainEl.scrollTop = st;
+  }
+
+  // ======================================================================
+  // ORDER SCREEN
+  // ======================================================================
+  let orderUi = null;
+
+  function activeCatalog() {
+    const d = S.data;
+    let items = d.items.filter((i) => i.active);
+    let deals = d.deals.filter((x) => x.active);
+    const menuId = Number(d.settings.active_menu_id || 0);
+    const menu = d.menus.find((m) => m.id === menuId);
+    if (menu) {
+      items = items.filter((i) => menu.item_ids.includes(i.id));
+      deals = deals.filter((x) => menu.deal_ids.includes(x.id));
+    }
+    return { items, deals, menu };
+  }
+  function dealSoldOut(deal) {
+    return deal.sold_out || deal.item_ids.some((id) => { const it = itemById(id); return !it || it.sold_out; });
+  }
+
+  function addItem(item) {
+    if (item.sold_out) { toast(item.name + ' is sold out', 'bad'); return; }
+    const lines = S.cart.lines;
+    const same = lines.find((l) => l.kind === 'item' && l.ref_id === item.id && !l.addons.length && !l.note && !l.free);
+    if (same) { same.qty += 1; S.history.push(same.uid); }
+    else {
+      const l = { uid: newId(), kind: 'item', ref_id: item.id, name: item.name, qty: 1, base_price: item.price, unit_price: item.price,
+        addons: [], note: '', free: false, tax_rate: item.tax_rate == null ? defaultRate() : item.tax_rate, category: item.category, components: [] };
+      lines.push(l);
+      S.history.push(l.uid);
+    }
+    warnLowStock(item, 1);
+    cartChanged();
+  }
+  function addDeal(deal) {
+    if (dealSoldOut(deal)) { toast(deal.name + ' is not available (an item is sold out)', 'bad'); return; }
+    const lines = S.cart.lines;
+    const same = lines.find((l) => l.kind === 'deal' && l.ref_id === deal.id && !l.addons.length && !l.note && !l.free);
+    if (same) { same.qty += 1; S.history.push(same.uid); }
+    else {
+      const l = { uid: newId(), kind: 'deal', ref_id: deal.id, name: deal.name, qty: 1, base_price: deal.price, unit_price: deal.price,
+        addons: [], note: '', free: false, tax_rate: deal.tax_rate == null ? defaultRate() : deal.tax_rate, category: 'deal', components: deal.item_ids.slice() };
+      lines.push(l);
+      S.history.push(l.uid);
+    }
+    cartChanged();
+  }
+  function warnLowStock(item, adding) {
+    if (!item.track_stock) return;
+    const inCart = S.cart.lines.reduce((n, l) => n + ((l.kind === 'item' && l.ref_id === item.id) || (l.kind === 'deal' && l.components.includes(item.id)) ? l.qty : 0), 0);
+    const left = item.stock - inCart;
+    if (left < 0) toast(`Only ${item.stock} ${item.name} left in stock`, 'bad');
+    else if (adding && left <= item.low_stock) toast(`${item.name}: ${left} left`);
+  }
+  function cartChanged() {
+    saveCart();
+    if (orderUi) orderUi.drawCart();
+  }
+  function undoLast() {
+    const uid = S.history.pop() || (S.cart.lines.length ? S.cart.lines[S.cart.lines.length - 1].uid : null);
+    if (!uid) return;
+    const l = S.cart.lines.find((x) => x.uid === uid);
+    if (!l) return undoLast();
+    if (l.qty > 1) l.qty -= 1;
+    else S.cart.lines = S.cart.lines.filter((x) => x.uid !== uid);
+    cartChanged();
+  }
+  async function cancelOrder() {
+    if (!S.cart.lines.length && !S.cart.customer) return;
+    if (!(await confirmBox('Cancel this order?', { ok: 'Cancel order', detail: 'All items in the order will be removed.' }))) return;
+    S.cart = newCart();
+    S.history = [];
+    cartChanged();
+  }
+  function totals() { return C.computeTotals(S.cart.lines, S.cart.discount); }
+
+  function viewOrder(root) {
+    const search = h('input', { type: 'search', placeholder: 'Search name or scan barcode', value: S.search, autocomplete: 'off', enterkeyhint: 'go' });
+    const cats = h('div', { class: 'cats' });
+    const tiles = h('div', { class: 'tiles' });
+    const cartBox = h('aside', { class: 'pos-cart' });
+    const bar = h('div', { class: 'posbar' });
+    const soldBtn = h('button', { class: 'btn small' + (S.soldOutMode ? ' on' : ''), onclick: () => {
+      S.soldOutMode = !S.soldOutMode;
+      soldBtn.className = 'btn small' + (S.soldOutMode ? ' on' : '');
+      soldBtn.textContent = S.soldOutMode ? 'Done' : 'Sold out';
+      drawTiles();
+      if (S.soldOutMode) toast('Tap an item to switch sold out on or off');
+    } }, S.soldOutMode ? 'Done' : 'Sold out');
+    const scanBtn = 'BarcodeDetector' in window && navigator.mediaDevices ? h('button', { class: 'btn small', onclick: cameraScan }, 'Scan') : null;
+
+    search.addEventListener('input', () => { S.search = search.value; drawTiles(); });
+    search.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const q = search.value.trim();
+      if (!q) return;
+      if (addByCode(q) || addSingleMatch()) { search.value = ''; S.search = ''; drawTiles(); }
+    });
+
+    function addSingleMatch() {
+      const list = filtered();
+      if (list.length === 1) { list[0].deal ? addDeal(list[0].deal) : addItem(list[0].item); return true; }
+      return false;
+    }
+
+    function filtered() {
+      const { items, deals } = activeCatalog();
+      const q = S.search.trim().toLowerCase();
+      const out = [];
+      if (S.cat === 'all' || S.cat === 'deals') {
+        for (const d of deals) if (!q || d.name.toLowerCase().includes(q)) out.push({ deal: d });
+      }
+      if (S.cat !== 'deals') {
+        for (const i of items) {
+          if (S.cat !== 'all' && i.category !== S.cat) continue;
+          if (q && !i.name.toLowerCase().includes(q) && !(i.barcode && i.barcode.toLowerCase().startsWith(q))) continue;
+          out.push({ item: i });
+        }
+      }
+      return out;
+    }
+
+    function drawCats() {
+      const { items, deals } = activeCatalog();
+      const used = categories().filter((c) => items.some((i) => i.category === c));
+      const extra = [...new Set(items.map((i) => i.category))].filter((c) => !used.includes(c));
+      const list = ['all', ...(deals.length ? ['deals'] : []), ...used, ...extra];
+      if (!list.includes(S.cat)) S.cat = 'all';
+      cats.replaceChildren(...list.map((c) => h('button', {
+        class: 'btn' + (S.cat === c ? ' on' : ''), onclick: () => { S.cat = c; drawCats(); drawTiles(); },
+      }, c === 'all' ? 'All' : c === 'deals' ? 'Meal deals' : c)), soldBtn, ...(scanBtn ? [scanBtn] : []));
+    }
+
+    function drawTiles() {
+      const list = filtered();
+      if (!list.length) {
+        tiles.replaceChildren(h('div', { class: 'muted', style: { gridColumn: '1/-1', padding: '20px' } },
+          S.data.items.length ? 'Nothing matches.' : 'No items yet. Add them under Menu.'));
+        return;
+      }
+      tiles.replaceChildren(...list.map((x) => {
+        if (x.deal) {
+          const d = x.deal;
+          const so = dealSoldOut(d);
+          return h('button', { class: 'tile deal' + (so ? ' soldout' : '') + (S.soldOutMode ? ' editmode' : ''), onclick: () => {
+            if (S.soldOutMode) return guard(() => api('POST', `/api/deals/${d.id}/soldout`, { sold_out: !d.sold_out }));
+            addDeal(d);
+          } },
+          h('div', { class: 'name' }, d.name),
+          h('div', { class: 'allergens' }, d.item_ids.map((id) => (itemById(id) || {}).name).filter(Boolean).join(' + ')),
+          h('div', { class: 'price' }, money(d.price)));
+        }
+        const i = x.item;
+        const low = i.track_stock && !i.sold_out && i.stock <= i.low_stock;
+        return h('button', { class: 'tile' + (i.sold_out ? ' soldout' : '') + (S.soldOutMode ? ' editmode' : ''), onclick: () => {
+          if (S.soldOutMode) return guard(() => api('POST', `/api/items/${i.id}/soldout`, { sold_out: !i.sold_out }));
+          addItem(i);
+        } },
+        i.has_photo ? h('div', { class: 'photo', style: { backgroundImage: `url(/api/photo/${i.id}?v=${i.photo_v})` } }) : null,
+        h('div', { class: 'name' }, i.name),
+        i.allergens.length ? h('div', { class: 'allergens' }, 'Contains: ' + i.allergens.join(', ')) : null,
+        h('div', { class: 'price row' }, h('span', { class: 'grow' }, money(i.price)),
+          i.track_stock ? h('span', { class: 'chip ' + (i.stock <= 0 ? 'bad' : low ? 'warn' : '') }, `${i.stock} left`) : null));
+      }));
+    }
+
+    function cartPanel(inSheet, closeSheet) {
+      const t = totals();
+      const cust = h('input', { value: S.cart.customer, placeholder: 'Customer name (optional)', autocomplete: 'off' });
+      cust.addEventListener('input', () => { S.cart.customer = cust.value; saveCart(); });
+      const lines = S.cart.lines.map((l) => {
+        const sub = [
+          l.kind === 'deal' ? l.components.map((id) => (itemById(id) || {}).name).filter(Boolean).join(', ') : null,
+          ...l.addons.map((a) => '+ ' + a.name),
+          l.note ? 'Note: ' + l.note : null,
+          l.free ? 'FREE' : null,
+        ].filter(Boolean);
+        return h('div', { class: 'cline' },
+          h('div', { class: 'qty' },
+            h('button', { class: 'btn', 'aria-label': 'Less', onclick: () => {
+              if (l.qty > 1) l.qty -= 1; else S.cart.lines = S.cart.lines.filter((x) => x !== l);
+              cartChanged();
+            } }, '−'),
+            h('span', { class: 'n' }, l.qty),
+            h('button', { class: 'btn', 'aria-label': 'More', onclick: () => {
+              l.qty += 1; S.history.push(l.uid);
+              if (l.kind === 'item') { const it = itemById(l.ref_id); if (it) warnLowStock(it, 1); }
+              cartChanged();
+            } }, '+')),
+          h('div', { class: 'info', onclick: () => editLine(l) },
+            h('div', { class: 'nm' }, l.name),
+            sub.length ? h('div', { class: 'sub' }, sub.join(' · ')) : h('div', { class: 'sub' }, 'Tap for add-ons or a note')),
+          h('div', { class: 'amt num' }, l.free ? 'FREE' : money(l.qty * l.unit_price)));
+      });
+      const hasLines = S.cart.lines.length > 0;
+      return h('div', { class: 'cart' },
+        h('div', { class: 'cart-head' }, inSheet ? h('div', { class: 'row', style: { marginBottom: '8px' } }, h('h2', { class: 'grow', style: { margin: 0 } }, 'Order'), h('button', { class: 'btn small', onclick: closeSheet }, 'Back to items')) : null, cust),
+        h('div', { class: 'cart-lines' }, hasLines ? lines : h('div', { class: 'cart-empty' }, 'Tap items to add them to the order.')),
+        h('div', { class: 'cart-foot' },
+          h('div', { class: 'totrow muted' }, h('span', null, 'Subtotal'), h('span', { class: 'num' }, money(t.subtotal))),
+          S.cart.discount ? h('div', { class: 'totrow', style: { color: 'var(--good)' } },
+            h('span', null, 'Discount' + (S.cart.discount.type === 'percent' ? ` ${S.cart.discount.value}%` : '') + (S.cart.discount.note ? ` (${S.cart.discount.note})` : '')),
+            h('span', { class: 'num' }, '-' + money(t.discountAmount))) : null,
+          h('div', { class: 'totrow grand' }, h('span', null, 'Total'), h('span', { class: 'num' }, money(t.total))),
+          h('div', { class: 'cart-actions' },
+            h('button', { class: 'btn', disabled: !hasLines, onclick: undoLast }, 'Undo'),
+            h('button', { class: 'btn', disabled: !hasLines, onclick: discountDialog }, 'Discount'),
+            h('button', { class: 'btn danger', disabled: !hasLines && !S.cart.customer, onclick: cancelOrder }, 'Cancel')),
+          h('button', { class: 'btn primary big block', disabled: !hasLines, onclick: () => { if (closeSheet) closeSheet(); payDialog(); } }, 'Charge ' + money(t.total))));
+    }
+
+    let sheet = null;
+    function openSheet() {
+      sheet = modal((box, close) => { box.append(cartPanel(true, close)); }, { cls: 'sheet', onClose: () => { sheet = null; } });
+    }
+    function drawCart() {
+      const t = totals();
+      const n = S.cart.lines.reduce((s, l) => s + l.qty, 0);
+      cartBox.replaceChildren(cartPanel(false));
+      bar.replaceChildren(
+        h('div', { class: 'sum', onclick: openSheet },
+          h('div', { class: 't num' }, money(t.total)),
+          h('div', { class: 'small muted' }, n ? `${n} item${n === 1 ? '' : 's'} · tap to view order` : 'No items yet')),
+        h('button', { class: 'btn', disabled: !n, onclick: undoLast }, 'Undo'),
+        h('button', { class: 'btn primary', disabled: !n, onclick: payDialog }, 'Charge'));
+      if (sheet) { sheet.box.replaceChildren(cartPanel(true, sheet.close)); }
+    }
+
+    orderUi = { drawCats, drawTiles, drawCart };
+    root.append(h('div', { class: 'pos' },
+      h('section', { class: 'pos-products' }, h('div', { class: 'pos-tools' }, search, cats), tiles, bar),
+      cartBox));
+    drawCats(); drawTiles(); drawCart();
+    if (!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches)) search.focus();
+  }
+
+  function addByCode(code) {
+    const it = (S.data.items || []).find((i) => i.active && i.barcode && i.barcode === code);
+    if (it) { addItem(it); return true; }
+    return false;
+  }
+  // Keyboard-style barcode scanners type fast and end with Enter.
+  (function scannerListener() {
+    let buf = '';
+    let last = 0;
+    document.addEventListener('keydown', (e) => {
+      if (S.view !== 'order' || !S.data) return;
+      const t = e.target;
+      if (t && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
+      if (document.querySelector('.backdrop')) return;
+      const now = Date.now();
+      if (now - last > 80) buf = '';
+      last = now;
+      if (e.key === 'Enter') {
+        if (buf.length >= 3 && !addByCode(buf)) toast('No item with barcode ' + buf, 'bad');
+        buf = '';
+      } else if (e.key.length === 1) buf += e.key;
+    });
+  })();
+
+  async function cameraScan() {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    } catch (e) { toast('Camera not available: ' + e.message, 'bad'); return; }
+    const det = new window.BarcodeDetector();
+    const video = h('video', { class: 'scan', autoplay: true, playsinline: true, muted: true });
+    video.srcObject = stream;
+    let running = true;
+    const m = modal((box, close) => {
+      box.append(head('Scan a barcode', close), video, h('p', { class: 'muted' }, 'Hold the barcode in front of the camera.'));
+    }, { onClose: () => { running = false; stream.getTracks().forEach((t) => t.stop()); } });
+    const loop = async () => {
+      if (!running) return;
+      try {
+        const codes = await det.detect(video);
+        if (codes.length) {
+          const code = codes[0].rawValue;
+          if (addByCode(code)) { m.close(); return; }
+          toast('No item with barcode ' + code, 'bad');
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      } catch (_) { /* frame not ready */ }
+      requestAnimationFrame(loop);
+    };
+    video.addEventListener('loadeddata', loop);
+  }
+
+  function editLine(line) {
+    const item = line.kind === 'item' ? itemById(line.ref_id) : null;
+    const cat = item ? item.category : 'deal';
+    const addons = S.data.addons.filter((a) => a.active && (!a.categories.length || a.categories.includes(cat)));
+    const draft = { qty: line.qty, addons: line.addons.slice(), note: line.note, free: line.free };
+    modal((box, close) => {
+      const qtyN = h('span', { class: 'n', style: { fontSize: '1.6em', fontWeight: 800, minWidth: '40px', textAlign: 'center' } }, draft.qty);
+      const note = h('input', { value: draft.note, placeholder: 'e.g. no onion, extra spicy', maxlength: 120 });
+      const quick = ['No onion', 'Extra spicy', 'No sauce', 'Gluten free', 'Takeaway', 'Warm it up'].map((q) =>
+        h('button', { class: 'btn small', onclick: () => { note.value = note.value ? note.value + ', ' + q.toLowerCase() : q.toLowerCase(); } }, q));
+      const addonBox = h('div', { class: 'chipset' });
+      const drawAddons = () => addonBox.replaceChildren(...addons.map((a) => {
+        const on = draft.addons.some((x) => x.id === a.id);
+        return h('button', { class: 'btn' + (on ? ' on' : ''), onclick: () => {
+          draft.addons = on ? draft.addons.filter((x) => x.id !== a.id) : [...draft.addons, { id: a.id, name: a.name, price: a.price }];
+          drawAddons();
+        } }, `${a.name} +${money(a.price)}`);
+      }));
+      drawAddons();
+      const free = h('input', { type: 'checkbox', checked: draft.free });
+      const allergens = item ? item.allergens : [...new Set(line.components.flatMap((id) => (itemById(id) || { allergens: [] }).allergens))];
+      box.append(head(line.name, close),
+        h('div', { class: allergens.length ? 'warnbox' : 'muted' }, allergens.length ? 'Allergens: ' + allergens.join(', ') : 'No allergens listed for this item.'),
+        h('div', { class: 'row', style: { justifyContent: 'center', margin: '10px 0' } },
+          h('button', { class: 'btn big', onclick: () => { if (draft.qty > 1) { draft.qty--; qtyN.textContent = draft.qty; } } }, '−'),
+          qtyN,
+          h('button', { class: 'btn big', onclick: () => { draft.qty++; qtyN.textContent = draft.qty; } }, '+')),
+        addons.length ? [h('label', null, 'Add-ons'), addonBox] : null,
+        h('label', null, 'Note for the kitchen'), note,
+        h('div', { class: 'chipset', style: { marginTop: '8px' } }, quick),
+        h('label', { class: 'check', style: { marginTop: '10px' } }, free, 'Give this item free'),
+        h('div', { class: 'grid2', style: { marginTop: '14px' } },
+          h('button', { class: 'btn big danger', onclick: () => {
+            S.cart.lines = S.cart.lines.filter((x) => x !== line); cartChanged(); close();
+          } }, 'Remove'),
+          h('button', { class: 'btn big primary', onclick: () => {
+            line.qty = draft.qty;
+            line.addons = draft.addons;
+            line.note = note.value.trim();
+            line.free = free.checked;
+            line.unit_price = line.base_price + line.addons.reduce((s, a) => s + a.price, 0);
+            cartChanged(); close();
+          } }, 'Save')));
+    });
+  }
+
+  function discountDialog() {
+    const d = S.cart.discount || { type: 'percent', value: '', note: '' };
+    let type = d.type;
+    modal((box, close) => {
+      const val = h('input', { inputmode: 'decimal', value: d.value === '' ? '' : type === 'amount' ? moneyInput(d.value) : d.value });
+      const note = h('input', { value: d.note || '', placeholder: 'Reason, e.g. staff, loyalty card' });
+      const tabs = h('div', { class: 'grid2' });
+      const quick = h('div', { class: 'chipset', style: { marginTop: '8px' } });
+      const draw = () => {
+        tabs.replaceChildren(
+          h('button', { class: 'btn' + (type === 'percent' ? ' on' : ''), onclick: () => { type = 'percent'; val.value = ''; draw(); } }, 'Percent %'),
+          h('button', { class: 'btn' + (type === 'amount' ? ' on' : ''), onclick: () => { type = 'amount'; val.value = ''; draw(); } }, 'Amount ' + cur()));
+        const opts = type === 'percent' ? [5, 10, 15, 20, 50] : [0.5, 1, 2, 5];
+        quick.replaceChildren(...opts.map((o) => h('button', { class: 'btn small', onclick: () => { val.value = type === 'percent' ? o : o.toFixed(2); } }, type === 'percent' ? o + '%' : money(o * 100))));
+      };
+      draw();
+      box.append(head('Discount', close), tabs, h('label', null, 'Value'), val, quick, h('label', null, 'Note'), note,
+        h('p', { class: 'small muted' }, 'To give one item free, tap the item in the order and tick "Give this item free".'),
+        h('div', { class: 'grid2', style: { marginTop: '12px' } },
+          h('button', { class: 'btn big', onclick: () => { S.cart.discount = null; cartChanged(); close(); } }, 'No discount'),
+          h('button', { class: 'btn big primary', onclick: () => {
+            const v = type === 'amount' ? C.parseMoney(val.value) : Number(val.value);
+            if (!(v > 0)) { toast('Enter a value', 'bad'); return; }
+            if (type === 'percent' && v > 100) { toast('Percent must be 100 or less', 'bad'); return; }
+            S.cart.discount = { type, value: v, note: note.value.trim() };
+            cartChanged(); close();
+          } }, 'Apply')));
+      setTimeout(() => val.focus(), 50);
+    });
+  }
+
+  // ---------- payment ----------
+  function noteButtons(total) {
+    // Common notes: next round amounts above the total
+    const notes = [5, 10, 20, 50, 100].map((n) => n * 100);
+    const out = [total];
+    for (const n of notes) if (n > total && !out.includes(n)) out.push(n);
+    const roundUp = Math.ceil(total / 100) * 100;
+    if (roundUp > total && !out.includes(roundUp)) out.splice(1, 0, roundUp);
+    return out.slice(0, 6);
+  }
+  function payDialog() {
+    if (!S.cart.lines.length) return;
+    const t = totals();
+    let method = 'cash';
+    modal((box, close) => {
+      const tendered = h('input', { inputmode: 'decimal', placeholder: 'Cash received' });
+      const changeBox = h('div');
+      const cashPart = h('div');
+      const methodsBox = h('div', { class: 'methods' });
+      const done = h('button', { class: 'btn good big block', style: { marginTop: '12px' } });
+      const drawChange = () => {
+        const got = C.parseMoney(tendered.value);
+        if (!tendered.value) changeBox.replaceChildren(h('div', { class: 'muted', style: { textAlign: 'center' } }, 'Type the cash received or tap a note.'));
+        else if (!(got >= t.total)) changeBox.replaceChildren(h('div', { class: 'change short' }, `${money(t.total - (got || 0))} still to pay`));
+        else changeBox.replaceChildren(h('div', { class: 'change' }, 'Change ' + money(got - t.total)));
+        done.disabled = method === 'cash' && tendered.value !== '' && !(got >= t.total);
+      };
+      const drawMethods = () => {
+        methodsBox.replaceChildren(...[['cash', 'Cash'], ['card', 'Card'], ['mobile', 'Mobile pay']].map(([k, l]) =>
+          h('button', { class: 'btn big' + (method === k ? ' on' : ''), onclick: () => { method = k; drawMethods(); } }, l)));
+        if (method === 'cash') {
+          cashPart.replaceChildren(h('label', null, 'Cash received'), tendered,
+            h('div', { class: 'notes' }, noteButtons(t.total).map((v) => h('button', { class: 'btn', onclick: () => { tendered.value = moneyInput(v); drawChange(); } }, v === t.total ? 'Exact' : money(v)))),
+            changeBox);
+          drawChange();
+          done.textContent = 'Done, cash taken';
+        } else {
+          cashPart.replaceChildren(h('div', { class: 'warnbox' }, method === 'card'
+            ? `Take ${money(t.total)} on your card reader. Tap Done when it is approved.`
+            : `Take ${money(t.total)} by mobile payment. Tap Done when it has arrived.`));
+          done.disabled = false;
+          done.textContent = 'Done, payment approved';
+        }
+      };
+      tendered.addEventListener('input', drawChange);
+      done.onclick = async () => {
+        done.disabled = true;
+        const got = method === 'cash' && tendered.value !== '' ? C.parseMoney(tendered.value) : null;
+        const ok = await completeSale(method, got);
+        if (ok) close(); else done.disabled = false;
+      };
+      box.append(head('Payment', close), h('div', { class: 'paybig num' }, money(t.total)), methodsBox, cashPart, done);
+      drawMethods();
+    });
+  }
+
+  async function completeSale(method, tendered) {
+    const t = totals();
+    const body = {
+      id: newId(),
+      lines: S.cart.lines.map((l) => ({ kind: l.kind, ref_id: l.ref_id, name: l.name, qty: l.qty, unit_price: l.unit_price,
+        addons: l.addons, note: l.note, free: l.free, tax_rate: l.tax_rate, components: l.components, category: l.category })),
+      discount: S.cart.discount,
+      customer_name: S.cart.customer.trim(),
+      payment_method: method,
+      tendered: method === 'cash' ? (tendered == null ? t.total : tendered) : null,
+      created_at: new Date().toISOString(),
+    };
+    S.myRecent.add(body.id);
+    let sale;
+    try {
+      const r = await api('POST', '/api/sales', body, { timeout: 5000 });
+      sale = r.sale;
+    } catch (e) {
+      if (!e.network && !(e.status >= 500)) { toast(e.message, 'bad'); return false; }
+      // Laptop not reachable: keep the sale on this device and send it later.
+      body.offline = true;
+      body.order_label = nextOfflineLabel();
+      body.day_id = S.data.day ? S.data.day.id : null;
+      queueOp({ kind: 'sale', body });
+      sale = localSale(body);
+      S.localSales.push(sale);
+      LS.set('localSales', S.localSales.slice(-200));
+      toast('Saved on this device. It will be sent when the link is back.');
+    }
+    S.cart = newCart();
+    S.history = [];
+    cartChanged();
+    refreshQueue();
+    receiptDialog(sale, { fresh: true });
+    if (dev.autoPrint) printSale(sale);
+    return true;
+  }
+  function localSale(body) {
+    const t = C.computeTotals(body.lines, body.discount);
+    return {
+      id: body.id, pending: true, order_no: null, order_label: body.order_label, invoice_no: null,
+      created_at: body.created_at, staff_name: S.data.me.name, reg_no: S.data.device.reg_no, customer_name: body.customer_name,
+      subtotal: t.subtotal, discount_type: body.discount ? body.discount.type : null, discount_value: body.discount ? body.discount.value : null,
+      discount_amount: t.discountAmount, discount_note: body.discount ? body.discount.note : null, total: t.total, tax_total: t.taxTotal,
+      taxes: t.taxes, payment_method: body.payment_method, tendered: body.tendered,
+      change_given: body.tendered != null ? Math.max(0, body.tendered - t.total) : null,
+      status: 'open', refunded: false, lines: body.lines.map((l) => ({ ...l })),
+    };
+  }
+  const orderLabel = (s) => s.order_label || s.order_no || '?';
+
+  // ---------- receipts ----------
+  function forPrint(sale) {
+    const s = Object.assign({}, sale, { order_no: orderLabel(sale) });
+    s.lines = sale.lines.map((l) => Object.assign({}, l, {
+      component_names: l.kind === 'deal' ? (l.components || []).map((id) => (itemById(id) || {}).name).filter(Boolean) : [],
+    }));
+    return s;
+  }
+  function receiptRows(sale, copy, chars) {
+    return R.build(forPrint(sale), settings(), { chars: chars || Number(dev.chars) || 32, copy });
+  }
+  function receiptText(sale) { return R.toText(receiptRows(sale, false, 32), 32); }
+
+  async function printSale(sale, copy) {
+    const W = Number(dev.chars) || 32;
+    const rows = receiptRows(sale, copy, W);
+    try {
+      if (dev.printMode === 'browser') { await R.printHtml(R.toHtml(rows, W, dev.paper)); return; }
+      if (dev.printMode === 'none') { toast('Printing is off on this device. Change it in Settings.'); return; }
+      const bytes = R.toEscPos(rows, W, { cut: dev.cut });
+      if (dev.printMode === 'laptop') await api('POST', '/api/print', { data: b64(bytes) }, { timeout: 25000 });
+      else if (dev.printMode === 'bluetooth') await R.blePrint(bytes);
+      else if (dev.printMode === 'serial') await R.serialPrint(bytes);
+      toast('Printed', 'good');
+    } catch (e) {
+      toast('Print failed: ' + (e.network ? 'no connection to the laptop' : e.message), 'bad');
+    }
+  }
+  function qrDialog(sale) {
+    modal((box, close) => {
+      const text = receiptText(sale);
+      let svg = '';
+      try {
+        const q = window.qrcode(0, 'L');
+        q.addData(text);
+        q.make();
+        svg = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+      } catch (e) { svg = '<p>Receipt is too long for a QR code. Use email instead.</p>'; }
+      box.append(head('Receipt QR code', close),
+        h('p', { class: 'muted' }, 'The customer scans this with their phone camera to keep the receipt.'),
+        h('div', { class: 'qr', html: svg }));
+    });
+  }
+  function emailReceipt(sale) {
+    const sub = `Receipt from ${settings().shop_name} - order ${orderLabel(sale)}`;
+    location.href = `mailto:?subject=${encodeURIComponent(sub)}&body=${encodeURIComponent(receiptText(sale))}`;
+  }
+  function receiptDialog(sale, { fresh } = {}) {
+    modal((box, close) => {
+      box.append(
+        fresh ? null : head('Order ' + orderLabel(sale), close),
+        fresh ? h('div', { class: 'ordernum' }, h('div', { class: 'muted' }, 'Order number'), h('div', { class: 'n' }, orderLabel(sale)),
+          sale.customer_name ? h('div', { style: { fontSize: '1.3em', fontWeight: 700 } }, sale.customer_name) : null) : null,
+        fresh && sale.payment_method === 'cash' && sale.change_given ? h('div', { class: 'change', style: { margin: '10px 0' } }, 'Give change ' + money(sale.change_given)) : null,
+        sale.pending ? h('div', { class: 'warnbox' }, 'Saved on this device only. It goes to the laptop when the link is back.') : null,
+        sale.refunded ? h('div', { class: 'badbox' }, `Refunded by ${sale.refunded_by || ''}: ${sale.refund_reason || ''}`) : null,
+        h('div', { class: 'grid3', style: { margin: '12px 0' } },
+          h('button', { class: 'btn', onclick: () => printSale(sale, !fresh) }, 'Print'),
+          h('button', { class: 'btn', onclick: () => qrDialog(sale) }, 'QR code'),
+          h('button', { class: 'btn', onclick: () => emailReceipt(sale) }, 'Email')),
+        h('div', { class: 'receipt-pre' }, receiptText(sale)),
+        !fresh && !sale.refunded && !sale.pending ? h('button', { class: 'btn danger block', style: { marginTop: '8px' }, onclick: () => { close(); refundDialog(sale); } }, 'Refund this sale') : null,
+        fresh ? h('button', { class: 'btn primary big block', style: { marginTop: '8px' }, onclick: close }, 'New order') : null,
+      );
+    }, { cls: '' });
+  }
+  function refundDialog(sale) {
+    modal((box, close) => {
+      const reason = h('input', { placeholder: 'Reason for the refund', maxlength: 200 });
+      const restock = h('input', { type: 'checkbox' });
+      const quick = ['Wrong order', 'Customer changed mind', 'Quality problem', 'Charged twice'].map((q) => h('button', { class: 'btn small', onclick: () => { reason.value = q; } }, q));
+      box.append(head(`Refund order ${orderLabel(sale)}`, close),
+        h('p', null, `Give back ${money(sale.total)} by ${sale.payment_method === 'card' ? 'card on your card reader' : sale.payment_method === 'mobile' ? 'mobile payment' : 'cash'}.`),
+        h('label', null, 'Reason'), reason, h('div', { class: 'chipset', style: { marginTop: '8px' } }, quick),
+        h('label', { class: 'check' }, restock, 'Put the items back in stock'),
+        h('button', { class: 'btn danger solid big block', style: { marginTop: '12px' }, onclick: async () => {
+          if (!reason.value.trim()) { toast('Enter a reason', 'bad'); return; }
+          if (!(await confirmBox(`Refund ${money(sale.total)}?`, { ok: 'Refund' }))) return;
+          const r = await guard(() => api('POST', `/api/sales/${sale.id}/refund`, { reason: reason.value.trim(), restock: restock.checked }), 'Refund saved');
+          if (r) { close(); refreshView('sales'); }
+        } }, 'Refund'));
+    });
+  }
+
+  // ======================================================================
+  // ORDER QUEUE
+  // ======================================================================
+  let queueRoot = null;
+  const refreshQueue = debounce(async () => {
+    try {
+      S.queue = await api('GET', '/api/sales?queue=1');
+    } catch (_) { /* offline: keep what we have */ }
+    drawNav();
+    if (S.view === 'queue') drawQueue();
+  }, 120);
+
+  function viewQueue(root) {
+    queueRoot = h('div', { class: 'page', style: { maxWidth: '1400px' } });
+    root.append(queueRoot);
+    drawQueue();
+    refreshQueue();
+  }
+  function setStatus(sale, status) {
+    sale.status = status;
+    const local = S.localSales.find((s) => s.id === sale.id);
+    if (local) { local.status = status; LS.set('localSales', S.localSales); }
+    drawQueue();
+    drawNav();
+    if (sale.pending) { queueOp({ kind: 'status', id: sale.id, status }); return; }
+    api('POST', `/api/sales/${sale.id}/status`, { status }).catch((e) => {
+      if (e.network) queueOp({ kind: 'status', id: sale.id, status });
+      else toast(e.message, 'bad');
+    });
+  }
+  function drawQueue() {
+    if (!queueRoot || S.view !== 'queue') return;
+    const serverIds = new Set(S.queue.map((s) => s.id));
+    const all = [...S.queue, ...S.localSales.filter((s) => !serverIds.has(s.id) && s.status !== 'collected')];
+    const col = (status) => all.filter((s) => s.status === status).sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const card = (s) => {
+      const mins = minsSince(s.created_at);
+      return h('div', { class: `qcard ${s.status}${s.pending ? ' pending' : ''}` },
+        h('div', { class: 'row' },
+          h('div', { class: 'qn grow' }, orderLabel(s), s.customer_name ? h('span', { style: { fontSize: '.55em', fontWeight: 700 } }, ' ' + s.customer_name) : null),
+          h('div', { class: 'wait' + (mins >= 10 && s.status === 'open' ? ' late' : ''), 'data-since': s.created_at }, mins + ' min')),
+        h('div', { class: 'small muted' }, `${timeOf(s.created_at)} · ${s.staff_name || ''}${s.pending ? ' · not sent yet' : ''}`),
+        h('ul', null, s.lines.map((l) => h('li', null, h('b', null, l.qty + ' × '), l.name,
+          l.kind === 'deal' ? h('span', { class: 'add' }, (l.components || []).map((id) => (itemById(id) || {}).name).filter(Boolean).join(', ')) : null,
+          (l.addons || []).map((a) => h('span', { class: 'add' }, '+ ' + a.name)),
+          l.note ? h('span', { class: 'note' }, l.note) : null))),
+        s.status === 'open' ? h('button', { class: 'btn good big block', onclick: () => setStatus(s, 'ready') }, 'Ready') : null,
+        s.status === 'ready' ? h('div', { class: 'grid2' },
+          h('button', { class: 'btn', onclick: () => setStatus(s, 'open') }, 'Back'),
+          h('button', { class: 'btn primary', onclick: () => setStatus(s, 'collected') }, 'Collected')) : null,
+        s.status === 'collected' ? h('button', { class: 'btn small', onclick: () => setStatus(s, 'ready') }, 'Undo collected') : null);
+    };
+    const open = col('open');
+    const ready = col('ready');
+    const done = col('collected').reverse().slice(0, 12);
+    queueRoot.replaceChildren(
+      h('div', { class: 'row', style: { marginBottom: '10px' } },
+        h('h2', { class: 'grow', style: { margin: 0 } }, 'Order queue'),
+        h('button', { class: 'btn small' + (dev.sound ? ' on' : ''), onclick: () => { dev.sound = !dev.sound; saveDev(); if (dev.sound) beep(); drawQueue(); } }, dev.sound ? 'Sound on' : 'Sound off')),
+      h('div', { class: 'qcols' },
+        h('div', null, h('h3', null, `Waiting (${open.length})`), open.length ? open.map(card) : h('p', { class: 'muted' }, 'No orders waiting.')),
+        h('div', null, h('h3', null, `Ready to collect (${ready.length})`), ready.map(card)),
+        h('div', null, h('h3', null, 'Collected (last 15 min)'), done.map(card))));
+  }
+  setInterval(() => {
+    document.querySelectorAll('.wait[data-since]').forEach((el) => {
+      const m = minsSince(el.dataset.since);
+      el.textContent = m + ' min';
+    });
+  }, 15000);
+
+  // ======================================================================
+  // SALES LIST
+  // ======================================================================
+  function viewSales(root) {
+    const page = h('div', { class: 'page' });
+    root.append(page);
+    const date = h('input', { type: 'date', value: S.salesDate || localDate(), style: { maxWidth: '200px' } });
+    const find = h('input', { type: 'search', placeholder: 'Order no, name or item', style: { maxWidth: '260px' } });
+    const list = h('div');
+    let rows = [];
+    const draw = () => {
+      const q = find.value.trim().toLowerCase();
+      const pend = date.value === localDate() ? S.localSales.filter((s) => S.outbox.some((o) => o.kind === 'sale' && o.body.id === s.id)) : [];
+      const all = [...pend, ...rows].filter((s) => !q || String(orderLabel(s)).toLowerCase() === q || (s.customer_name || '').toLowerCase().includes(q)
+        || s.lines.some((l) => l.name.toLowerCase().includes(q)) || String(s.invoice_no) === q);
+      if (!all.length) { list.replaceChildren(h('p', { class: 'muted' }, 'No sales.')); return; }
+      list.replaceChildren(h('div', { class: 'list' }, all.map((s) => h('div', { class: 'li click', onclick: () => receiptDialog(s) },
+        h('div', { style: { fontSize: '1.4em', fontWeight: 800, minWidth: '54px' } }, orderLabel(s)),
+        h('div', { class: 'grow' },
+          h('div', null, s.lines.map((l) => `${l.qty} ${l.name}`).join(', ')),
+          h('div', { class: 'small muted' }, `${timeOf(s.created_at)} · ${s.staff_name || ''} · ${s.payment_method}${s.customer_name ? ' · ' + s.customer_name : ''}`)),
+        h('div', { class: 'right' },
+          h('div', { class: 'num', style: { fontWeight: 700, textDecoration: s.refunded ? 'line-through' : 'none' } }, money(s.total)),
+          s.refunded ? h('span', { class: 'chip bad' }, 'refunded') : s.pending ? h('span', { class: 'chip warn' }, 'not sent') : h('span', { class: 'chip' }, s.status))))));
+    };
+    const load = async () => {
+      S.salesDate = date.value;
+      list.replaceChildren(h('p', { class: 'muted' }, 'Loading...'));
+      try { rows = await api('GET', `/api/sales?from=${date.value}&to=${date.value}`); } catch (e) { rows = []; list.replaceChildren(h('div', { class: 'badbox' }, e.message)); }
+      draw();
+    };
+    date.addEventListener('change', load);
+    find.addEventListener('input', draw);
+    page.append(h('div', { class: 'row', style: { marginBottom: '12px' } }, h('h2', { class: 'grow', style: { margin: 0 } }, 'Sales'), date, find),
+      S.failed.length ? h('div', { class: 'badbox' }, `${S.failed.length} sale(s) taken offline were refused by the laptop. `,
+        h('button', { class: 'btn small', onclick: showFailed }, 'Show')) : null,
+      list);
+    load();
+  }
+  function showFailed() {
+    modal((box, close) => {
+      box.append(head('Sales the laptop refused', close),
+        h('p', { class: 'muted' }, 'These were kept on this device. Check them, enter them again if needed, then clear the list.'),
+        h('div', { class: 'list' }, S.failed.map((f) => h('div', { class: 'li' }, h('div', { class: 'grow' },
+          h('div', null, f.op.kind === 'sale' ? `${f.op.body.order_label || ''} ${f.op.body.lines.map((l) => l.qty + ' ' + l.name).join(', ')}` : `${f.op.kind} ${f.op.id}`),
+          h('div', { class: 'small muted' }, `${new Date(f.at).toLocaleString()} · ${f.error}`))))),
+        h('button', { class: 'btn danger block', style: { marginTop: '12px' }, onclick: async () => {
+          if (!(await confirmBox('Clear this list?'))) return;
+          S.failed = []; LS.set('failed', []); close(); show('sales');
+        } }, 'Clear list'));
+    });
+  }
+
+  // ======================================================================
+  // REPORTS
+  // ======================================================================
+  function statBox(k, v, sub) { return h('div', { class: 'stat' }, h('div', { class: 'k' }, k), h('div', { class: 'v num' }, v), sub ? h('div', { class: 'small muted' }, sub) : null); }
+  function bestTable(best) {
+    if (!best.length) return h('p', { class: 'muted' }, 'No sales yet.');
+    const max = Math.max(...best.map((b) => b.qty));
+    return h('div', { class: 'tablewrap' }, h('table', null,
+      h('tr', null, h('th', null, 'Item'), h('th', { class: 'r' }, 'Sold'), h('th', { style: { width: '35%' } }), h('th', { class: 'r' }, 'Takings')),
+      best.map((b) => h('tr', null, h('td', null, b.name, b.kind === 'deal' ? h('span', { class: 'chip', style: { marginLeft: '6px' } }, 'deal') : null),
+        h('td', { class: 'r num' }, b.qty), h('td', null, h('div', { class: 'bar', style: { width: (b.qty / max) * 100 + '%' } })), h('td', { class: 'r num' }, money(b.amount))))));
+  }
+  function taxTable(taxes) {
+    const tn = settings().tax_name || 'Tax';
+    if (!taxes.length) return h('p', { class: 'muted' }, 'No sales yet.');
+    return h('div', { class: 'tablewrap' }, h('table', null,
+      h('tr', null, h('th', null, `${tn} rate`), h('th', { class: 'r' }, `Sales incl. ${tn}`), h('th', { class: 'r' }, tn), h('th', { class: 'r' }, `Sales excl. ${tn}`)),
+      taxes.map((t) => h('tr', null, h('td', null, t.rate + '%'), h('td', { class: 'r num' }, money(t.gross)), h('td', { class: 'r num' }, money(t.tax)), h('td', { class: 'r num' }, money(t.net)))),
+      taxes.length > 1 ? h('tr', null, h('th', null, 'Total'), h('th', { class: 'r num' }, money(taxes.reduce((s, t) => s + t.gross, 0))),
+        h('th', { class: 'r num' }, money(taxes.reduce((s, t) => s + t.tax, 0))), h('th', { class: 'r num' }, money(taxes.reduce((s, t) => s + t.net, 0)))) : null));
+  }
+  function summaryBlock(sum, expected) {
+    return [
+      h('div', { class: 'stats' },
+        statBox('Takings', money(sum.total), `${sum.orders} orders`),
+        statBox('Average order', money(sum.average)),
+        statBox('Cash', money(sum.by_method.cash), `${sum.count_by_method.cash || 0} sales`),
+        statBox('Card', money(sum.by_method.card), `${sum.count_by_method.card || 0} sales`),
+        statBox('Mobile pay', money(sum.by_method.mobile), `${sum.count_by_method.mobile || 0} sales`),
+        statBox('Refunds', money(sum.refund_total), `${sum.refunds} refunded`),
+        statBox('Discounts given', money(sum.discounts)),
+        expected != null ? statBox('Cash that should be in the box', money(expected), 'float + cash sales') : null),
+    ];
+  }
+  function periodPresets(set) {
+    const today = new Date();
+    const d = (x) => localDate(x);
+    const mon = new Date(today); mon.setDate(today.getDate() - ((today.getDay() + 6) % 7));
+    const first = new Date(today.getFullYear(), today.getMonth(), 1);
+    const lastMonthStart = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+    const lastMonthEnd = new Date(today.getFullYear(), today.getMonth(), 0);
+    const ago = (n) => { const x = new Date(today); x.setDate(x.getDate() - n); return x; };
+    return h('div', { class: 'chipset' },
+      h('button', { class: 'btn small', onclick: () => set(d(mon), d(today), 'day') }, 'This week'),
+      h('button', { class: 'btn small', onclick: () => set(d(ago(6)), d(today), 'day') }, 'Last 7 days'),
+      h('button', { class: 'btn small', onclick: () => set(d(first), d(today), 'day') }, 'This month'),
+      h('button', { class: 'btn small', onclick: () => set(d(lastMonthStart), d(lastMonthEnd), 'day') }, 'Last month'),
+      h('button', { class: 'btn small', onclick: () => set(d(ago(7 * 12)), d(today), 'week') }, 'Weekly, 12 weeks'),
+      h('button', { class: 'btn small', onclick: () => set(`${today.getFullYear()}-01-01`, d(today), 'month') }, 'Monthly, this year'));
+  }
+  function viewReports(root) {
+    const page = h('div', { class: 'page' });
+    root.append(page);
+    const tab = S.reportTab || 'today';
+    const tabs = [['today', 'Today'], ['period', 'Weekly & monthly'], ['events', 'Events'], ['tax', 'Tax summary'], ['export', 'Export']];
+    const body = h('div');
+    page.append(h('div', { class: 'tabs' }, tabs.map(([k, l]) => h('button', { class: 'btn' + (tab === k ? ' on' : ''), onclick: () => { S.reportTab = k; show('reports'); } }, l))), body);
+    S.rangeFrom = S.rangeFrom || localDate(new Date(Date.now() - 6 * 86400000));
+    S.rangeTo = S.rangeTo || localDate();
+    S.rangeGroup = S.rangeGroup || 'day';
+    const rangeForm = (onChange, withGroup) => {
+      const from = h('input', { type: 'date', value: S.rangeFrom });
+      const to = h('input', { type: 'date', value: S.rangeTo });
+      const group = h('select', null, ['day', 'week', 'month'].map((g) => h('option', { value: g, selected: S.rangeGroup === g }, 'By ' + g)));
+      const apply = () => { S.rangeFrom = from.value; S.rangeTo = to.value; S.rangeGroup = group.value; onChange(); };
+      [from, to, group].forEach((x) => x.addEventListener('change', apply));
+      return h('div', { class: 'card' },
+        h('div', { class: 'grid3' }, h('div', null, h('label', null, 'From'), from), h('div', null, h('label', null, 'To'), to), withGroup ? h('div', null, h('label', null, 'Group'), group) : h('div')),
+        h('div', { style: { marginTop: '10px' } }, periodPresets((f, t, g) => { from.value = f; to.value = t; group.value = g; apply(); })));
+    };
+
+    if (tab === 'today') {
+      (async () => {
+        let r;
+        try { r = await api('GET', '/api/day'); } catch (e) { body.append(h('div', { class: 'badbox' }, e.message)); return; }
+        if (!r) { body.append(h('p', { class: 'muted' }, 'No sales yet. The day starts with the first sale.')); return; }
+        const ev = r.event;
+        body.append(
+          h('h2', null, (r.day.closed_at ? 'Last selling day: ' : 'Today: ') + niceDate(r.day.business_date) + (ev ? ' · ' + ev.name : '')),
+          r.day.closed_at ? h('div', { class: 'warnbox' }, 'This day is closed. A new day starts with the next sale.') : h('p', { class: 'muted small' }, 'Updates live with each sale.'),
+          ...summaryBlock(r.summary, r.expected_cash),
+          h('div', { class: 'section-title' }, h('h3', null, 'Best sellers')), bestTable(r.summary.best),
+          h('div', { class: 'section-title' }, h('h3', null, 'Tax')), taxTable(r.summary.taxes));
+      })();
+    } else if (tab === 'period') {
+      const out = h('div');
+      const load = async () => {
+        out.replaceChildren(h('p', { class: 'muted' }, 'Loading...'));
+        try {
+          const r = await api('GET', `/api/reports/period?from=${S.rangeFrom}&to=${S.rangeTo}&group=${S.rangeGroup}`);
+          const label = (p) => S.rangeGroup === 'month' ? new Date(p + '-15').toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+            : S.rangeGroup === 'week' ? 'Week of ' + niceDate(p) : niceDate(p);
+          out.replaceChildren(...summaryBlock(r.summary),
+            h('div', { class: 'section-title' }, h('h3', null, 'Totals')),
+            r.rows.length ? h('div', { class: 'tablewrap' }, h('table', null,
+              h('tr', null, ['Period', 'Days', 'Orders', 'Takings', 'Cash', 'Card', 'Mobile', 'Refunds', 'Costs'].map((x, i) => h('th', { class: i ? 'r' : '' }, x))),
+              r.rows.map((x) => h('tr', null, h('td', null, label(x.period)), h('td', { class: 'r' }, x.days), h('td', { class: 'r' }, x.orders),
+                ...[x.total, x.cash, x.card, x.mobile, x.refunds, x.costs].map((v) => h('td', { class: 'r num' }, money(v))))))) : h('p', { class: 'muted' }, 'No sales in this period.'),
+            h('div', { class: 'section-title' }, h('h3', null, 'Best sellers')), bestTable(r.summary.best));
+        } catch (e) { out.replaceChildren(h('div', { class: 'badbox' }, e.message)); }
+      };
+      body.append(rangeForm(load, true), h('div', { style: { height: '12px' } }), out);
+      load();
+    } else if (tab === 'events') {
+      const out = h('div');
+      const load = async () => {
+        try {
+          const rows = await api('GET', `/api/reports/events?from=${S.rangeFrom}&to=${S.rangeTo}`);
+          out.replaceChildren(rows.length ? h('div', { class: 'tablewrap' }, h('table', null,
+            h('tr', null, ['Event', 'Days', 'Orders', 'Takings', 'Avg per day', settings().tax_name || 'Tax', 'Costs', 'Profit'].map((x, i) => h('th', { class: i ? 'r' : '' }, x))),
+            rows.map((x) => h('tr', null, h('td', null, x.name, x.location ? h('div', { class: 'small muted' }, x.location) : null), h('td', { class: 'r' }, x.days), h('td', { class: 'r' }, x.orders),
+              ...[x.total, x.average_per_day, x.tax, x.costs].map((v) => h('td', { class: 'r num' }, money(v))),
+              h('td', { class: 'r num', style: { fontWeight: 700, color: x.profit < 0 ? 'var(--bad)' : 'var(--good)' } }, money(x.profit)))))) : h('p', { class: 'muted' }, 'No sales in this period.'),
+          h('p', { class: 'small muted' }, `Profit is takings without ${settings().tax_name || 'tax'}, minus the costs you entered for each day (pitch fee, fuel, ingredients). Add costs under Day.`));
+        } catch (e) { out.replaceChildren(h('div', { class: 'badbox' }, e.message)); }
+      };
+      body.append(rangeForm(load, false), h('div', { style: { height: '12px' } }), out);
+      load();
+    } else if (tab === 'tax') {
+      const out = h('div');
+      const load = async () => {
+        try {
+          const r = await api('GET', `/api/reports/period?from=${S.rangeFrom}&to=${S.rangeTo}&group=month`);
+          out.replaceChildren(h('h3', null, `${settings().tax_name || 'Tax'} per rate, ${niceDate(S.rangeFrom)} to ${niceDate(S.rangeTo)}`), taxTable(r.summary.taxes),
+            h('p', { class: 'small muted' }, 'Refunded sales are left out. Discounts are shared across the tax rates of the items in each order.'));
+        } catch (e) { out.replaceChildren(h('div', { class: 'badbox' }, e.message)); }
+      };
+      body.append(rangeForm(load, false), h('div', { style: { height: '12px' } }), out);
+      load();
+    } else {
+      const dl = (fmt, what) => {
+        const url = `/api/export.${fmt}?from=${S.rangeFrom}&to=${S.rangeTo}&what=${what || ''}&token=${encodeURIComponent(S.token)}`;
+        const a = h('a', { href: url, download: '' });
+        document.body.append(a); a.click(); a.remove();
+      };
+      body.append(rangeForm(() => {}, false),
+        h('div', { class: 'card' },
+          h('h3', null, 'Excel'),
+          h('p', { class: 'muted' }, 'One file with three sheets: sales, items sold and the tax summary.'),
+          h('button', { class: 'btn primary', onclick: () => dl('xlsx') }, 'Download Excel file'),
+          h('h3', { style: { marginTop: '18px' } }, 'CSV'),
+          h('div', { class: 'chipset' },
+            h('button', { class: 'btn', onclick: () => dl('csv', 'sales') }, 'Sales CSV'),
+            h('button', { class: 'btn', onclick: () => dl('csv', 'lines') }, 'Items sold CSV'),
+            h('button', { class: 'btn', onclick: () => dl('csv', 'tax') }, 'Tax summary CSV'))));
+    }
+  }
+
+  // ======================================================================
+  // SELLING DAY: open, costs, close with cash count
+  // ======================================================================
+  function eventSelect(value) {
+    return h('select', null, h('option', { value: '' }, 'No event'),
+      (S.data.events || []).filter((e) => e.active || e.id === value).map((e) => h('option', { value: e.id, selected: e.id === value }, e.name + (e.location ? ' (' + e.location + ')' : ''))));
+  }
+  function editEvent(ev) {
+    ev = ev || {};
+    modal((box, close) => {
+      const name = h('input', { value: ev.name || '', placeholder: 'e.g. Saturday farmers market' });
+      const loc = h('input', { value: ev.location || '', placeholder: 'Place' });
+      const notes = h('textarea', { value: ev.notes || '' });
+      box.append(head(ev.id ? 'Edit event' : 'New event or location', close),
+        h('label', null, 'Name'), name, h('label', null, 'Location'), loc, h('label', null, 'Notes'), notes,
+        h('button', { class: 'btn primary big block', style: { marginTop: '12px' }, onclick: async () => {
+          const r = await guard(() => api('POST', '/api/events' + (ev.id ? '/' + ev.id : ''), { name: name.value, location: loc.value, notes: notes.value }), 'Saved');
+          if (r) { close(); await loadBoot(); show('day'); }
+        } }, 'Save'));
+    });
+  }
+  function cashCounter(onTotal) {
+    const denoms = [10000, 5000, 2000, 1000, 500, 200, 100, 50, 20, 10, 5];
+    const inputs = denoms.map((d) => h('input', { type: 'number', inputmode: 'numeric', min: 0, placeholder: '0', style: { minHeight: '40px' } }));
+    const totalEl = h('b', { class: 'num' }, money(0));
+    const calc = () => {
+      const t = denoms.reduce((s, d, i) => s + d * (Number(inputs[i].value) || 0), 0);
+      totalEl.textContent = money(t);
+      onTotal(t);
+    };
+    inputs.forEach((i) => i.addEventListener('input', calc));
+    return h('div', null,
+      h('div', { class: 'grid3' }, denoms.map((d, i) => h('div', null, h('label', null, money(d) + ' ×'), inputs[i]))),
+      h('p', null, 'Counted: ', totalEl));
+  }
+  function viewDay(root) {
+    const page = h('div', { class: 'page' });
+    root.append(page);
+    (async () => {
+      let r = null;
+      try { r = await api('GET', '/api/day'); } catch (e) { page.append(h('div', { class: 'badbox' }, e.message)); return; }
+      const open = r && !r.day.closed_at ? r : null;
+      if (!open) {
+        const ev = eventSelect(S.data.settings.last_event_id ? Number(S.data.settings.last_event_id) : null);
+        const float = h('input', { inputmode: 'decimal', placeholder: '0.00' });
+        page.append(h('div', { class: 'card' },
+          h('h2', null, 'Start a selling day'),
+          h('p', { class: 'muted' }, 'Order numbers start again from 1. If you skip this, the day opens by itself with the first sale.'),
+          h('label', null, 'Event or location'), h('div', { class: 'row' }, h('div', { class: 'grow' }, ev), h('button', { class: 'btn', onclick: () => editEvent() }, 'New')),
+          h('label', null, 'Cash float in the box at the start'), float,
+          h('div', { class: 'row', style: { marginTop: '12px' } },
+            h('button', { class: 'btn primary big grow', onclick: async () => {
+              const ok = await guard(() => api('POST', '/api/day/open', { event_id: ev.value || null, opening_float: C.parseMoney(float.value) || 0 }), 'Day opened');
+              if (ok) { await loadBoot(); show('day'); }
+            } }, 'Open day'),
+            h('button', { class: 'btn big', onclick: () => { S.menuTab = 'stock'; show('menu'); } }, 'Set starting stock'))));
+      } else {
+        const d = open.day;
+        const ev = eventSelect(d.event_id);
+        const float = h('input', { inputmode: 'decimal', value: moneyInput(d.opening_float) });
+        const saveDay = () => guard(() => api('POST', '/api/day/update', { event_id: ev.value || null, opening_float: C.parseMoney(float.value) || 0 }), 'Saved');
+        ev.addEventListener('change', saveDay);
+        float.addEventListener('change', saveDay);
+        const costDesc = h('input', { placeholder: 'e.g. Pitch fee' });
+        const costAmt = h('input', { inputmode: 'decimal', placeholder: '0.00' });
+        const counted = h('input', { inputmode: 'decimal', placeholder: '0.00' });
+        const note = h('input', { placeholder: 'Note (optional)' });
+        const diffEl = h('div');
+        const showDiff = () => {
+          const c = C.parseMoney(counted.value);
+          if (!Number.isFinite(c)) { diffEl.replaceChildren(); return; }
+          const diff = c - open.expected_cash;
+          diffEl.replaceChildren(h('div', { class: diff === 0 ? 'goodbox' : 'warnbox' },
+            diff === 0 ? 'The cash matches.' : diff > 0 ? `${money(diff)} more than expected.` : `${money(-diff)} less than expected.`));
+        };
+        counted.addEventListener('input', showDiff);
+        const counter = h('div', { class: 'hidden' }, cashCounter((t) => { counted.value = moneyInput(t); showDiff(); }));
+        const s = open.summary;
+        page.append(
+          h('div', { class: 'card' },
+            h('h2', null, 'Selling day ' + niceDate(d.business_date)),
+            h('p', { class: 'muted' }, `Opened ${timeOf(d.opened_at)} by ${d.opened_by || ''}. Next order number: ${d.next_order_no}.`),
+            h('div', { class: 'grid2' },
+              h('div', null, h('label', null, 'Event or location'), h('div', { class: 'row' }, h('div', { class: 'grow' }, ev), h('button', { class: 'btn', onclick: () => editEvent() }, 'New'))),
+              h('div', null, h('label', null, 'Cash float at the start'), float))),
+          h('div', { class: 'card' },
+            h('h3', null, 'Costs for this day'),
+            open.costs.length ? h('div', { class: 'list' }, open.costs.map((c) => h('div', { class: 'li' }, h('div', { class: 'grow' }, c.description), h('b', { class: 'num' }, money(c.amount)),
+              h('button', { class: 'btn small danger', onclick: async () => {
+                if (!(await confirmBox(`Delete cost "${c.description}"?`, { ok: 'Delete' }))) return;
+                if (await guard(() => api('DELETE', '/api/costs/' + c.id))) show('day');
+              } }, 'Delete')))) : h('p', { class: 'muted' }, 'No costs yet.'),
+            h('div', { class: 'chipset', style: { marginTop: '10px' } }, ['Pitch fee', 'Fuel', 'Ingredients', 'Packaging'].map((x) => h('button', { class: 'btn small', onclick: () => { costDesc.value = x; costAmt.focus(); } }, x))),
+            h('div', { class: 'row', style: { marginTop: '8px' } }, h('div', { class: 'grow' }, costDesc), h('div', { style: { width: '120px' } }, costAmt),
+              h('button', { class: 'btn primary', onclick: async () => {
+                if (await guard(() => api('POST', '/api/costs', { description: costDesc.value, amount: C.parseMoney(costAmt.value) }), 'Cost added')) show('day');
+              } }, 'Add'))),
+          h('div', { class: 'card' },
+            h('h3', null, 'Close the day'),
+            ...summaryBlock(s, open.expected_cash),
+            h('label', null, 'Cash counted in the box'),
+            h('div', { class: 'row' }, h('div', { class: 'grow' }, counted), h('button', { class: 'btn', onclick: () => counter.classList.toggle('hidden') }, 'Count notes and coins')),
+            counter, diffEl, h('label', null, 'Note'), note,
+            h('p', { class: 'small muted' }, 'Check the card total against your card reader\'s own end-of-day report. Closing saves the leftover stock counts and makes a backup.'),
+            h('button', { class: 'btn primary big block', onclick: async () => {
+              const c = C.parseMoney(counted.value);
+              if (!Number.isFinite(c)) { toast('Enter the cash you counted', 'bad'); return; }
+              if (!(await confirmBox('Close the selling day?', { ok: 'Close day', danger: false, detail: 'Open orders are marked collected and the next sale starts at order number 1.' }))) return;
+              const res = await guard(() => api('POST', '/api/day/close', { counted_cash: c, note: note.value }));
+              if (res) { await loadBoot(); dayReportDialog(res.report, res.backup); show('day'); }
+            } }, 'Close day')));
+      }
+      // past days
+      let days = [];
+      try { days = await api('GET', '/api/days?limit=60'); } catch (_) { /* ignore */ }
+      const closed = days.filter((x) => x.closed_at);
+      page.append(h('div', { class: 'section-title' }, h('h3', null, 'Past days')),
+        closed.length ? h('div', { class: 'list' }, closed.map((x) => h('div', { class: 'li click', onclick: async () => {
+          const rep = await guard(() => api('GET', '/api/day/' + x.id));
+          if (rep) dayReportDialog(rep);
+        } }, h('div', { class: 'grow' }, h('div', null, niceDate(x.business_date)), h('div', { class: 'small muted' }, (x.event_name || 'No event') + ` · ${x.orders} orders`)),
+        h('div', { class: 'right' }, h('div', { class: 'num', style: { fontWeight: 700 } }, money(x.total)),
+          x.cash_difference ? h('span', { class: 'chip warn' }, `cash ${x.cash_difference > 0 ? '+' : ''}${money(x.cash_difference)}`) : h('span', { class: 'chip good' }, 'cash ok'))))) : h('p', { class: 'muted' }, 'No closed days yet.'));
+    })();
+  }
+  function dayReportDialog(rep, backup) {
+    modal((box, close) => {
+      const d = rep.day;
+      const left = d.leftovers || [];
+      box.append(head('Day report ' + niceDate(d.business_date), close),
+        rep.event ? h('p', null, 'Event: ', h('b', null, rep.event.name)) : null,
+        backup ? (backup.error ? h('div', { class: 'badbox' }, 'Backup failed: ' + backup.error) : h('div', { class: backup.warning ? 'warnbox' : 'goodbox' }, backup.warning || 'Backup saved: ' + backup.file)) : null,
+        ...summaryBlock(rep.summary),
+        d.closed_at ? h('div', { class: 'card', style: { marginTop: '12px' } },
+          h('div', { class: 'totrow' }, h('span', null, 'Float at start'), h('span', { class: 'num' }, money(d.opening_float))),
+          h('div', { class: 'totrow' }, h('span', null, 'Expected cash'), h('span', { class: 'num' }, money(d.expected_cash))),
+          h('div', { class: 'totrow' }, h('span', null, 'Counted cash'), h('span', { class: 'num' }, money(d.counted_cash))),
+          h('div', { class: 'totrow', style: { fontWeight: 800 } }, h('span', null, 'Difference'), h('span', { class: 'num' }, money(d.cash_difference))),
+          d.close_note ? h('p', { class: 'muted' }, d.close_note) : null,
+          h('p', { class: 'small muted' }, `Closed ${new Date(d.closed_at).toLocaleString()} by ${d.closed_by || ''}`)) : null,
+        rep.costs.length ? [h('h3', { style: { marginTop: '14px' } }, 'Costs'), h('table', null, rep.costs.map((c) => h('tr', null, h('td', null, c.description), h('td', { class: 'r num' }, money(c.amount)))))] : null,
+        left.length ? [h('h3', { style: { marginTop: '14px' } }, 'Leftover stock'), h('table', null,
+          h('tr', null, h('th', null, 'Item'), h('th', { class: 'r' }, 'Start'), h('th', { class: 'r' }, 'Sold'), h('th', { class: 'r' }, 'Left')),
+          left.map((x) => h('tr', null, h('td', null, x.name), h('td', { class: 'r' }, x.start_stock), h('td', { class: 'r' }, x.start_stock - x.stock), h('td', { class: 'r' }, x.stock))))] : null,
+        h('h3', { style: { marginTop: '14px' } }, 'Best sellers'), bestTable(rep.summary.best),
+        h('h3', { style: { marginTop: '14px' } }, 'Tax'), taxTable(rep.summary.taxes));
+    }, { cls: 'wide' });
+  }
+
+  // ======================================================================
+  // MENU: items, add-ons, deals, saved menus, stock
+  // ======================================================================
+  function viewMenu(root) {
+    const page = h('div', { class: 'page' });
+    root.append(page);
+    const tab = S.menuTab || 'items';
+    const tabs = [['items', 'Items'], ['addons', 'Add-ons'], ['deals', 'Meal deals'], ['menus', 'Saved menus'], ['stock', 'Stock']];
+    page.append(h('div', { class: 'tabs' }, tabs.map(([k, l]) => h('button', { class: 'btn' + (tab === k ? ' on' : ''), onclick: () => { S.menuTab = k; show('menu'); } }, l))));
+    const d = S.data;
+    const activeMenu = d.menus.find((m) => m.id === Number(d.settings.active_menu_id || 0));
+    if (tab === 'items') {
+      const q = h('input', { type: 'search', placeholder: 'Find an item', value: S.menuFind || '' });
+      const list = h('div');
+      const draw = () => {
+        S.menuFind = q.value;
+        const f = q.value.trim().toLowerCase();
+        const items = d.items.filter((i) => i.active && (!f || i.name.toLowerCase().includes(f) || (i.barcode || '').includes(f)));
+        list.replaceChildren(items.length ? h('div', { class: 'list' }, items.map((i) => h('div', { class: 'li' },
+          h('div', { class: 'thumb', style: i.has_photo ? { backgroundImage: `url(/api/photo/${i.id}?v=${i.photo_v})` } : {} }),
+          h('div', { class: 'grow click', style: { cursor: 'pointer' }, onclick: () => editItem(i) },
+            h('div', { style: { fontWeight: 600 } }, i.name),
+            h('div', { class: 'small muted' }, [i.category, money(i.price), i.barcode ? 'code ' + i.barcode : null, i.track_stock ? `${i.stock} in stock` : null, i.allergens.length ? i.allergens.join(', ') : null].filter(Boolean).join(' · '))),
+          h('button', { class: 'btn small' + (i.sold_out ? ' danger' : ''), onclick: () => guard(() => api('POST', `/api/items/${i.id}/soldout`, { sold_out: !i.sold_out })) }, i.sold_out ? 'Sold out' : 'Available')))) : h('p', { class: 'muted' }, 'No items.'));
+      };
+      q.addEventListener('input', draw);
+      page.append(h('div', { class: 'row', style: { marginBottom: '10px' } }, h('div', { class: 'grow' }, q), h('button', { class: 'btn primary', onclick: () => editItem(null) }, 'Add item')),
+        activeMenu ? h('p', { class: 'small muted' }, `The order screen shows the "${activeMenu.name}" menu. Change it under Saved menus.`) : null, list);
+      draw();
+    } else if (tab === 'addons') {
+      page.append(h('div', { class: 'row', style: { marginBottom: '10px' } }, h('p', { class: 'muted grow', style: { margin: 0 } }, 'Extras with their own price. Pick them by tapping an item in the order.'),
+        h('button', { class: 'btn primary', onclick: () => editAddon(null) }, 'Add add-on')),
+      d.addons.length ? h('div', { class: 'list' }, d.addons.map((a) => h('div', { class: 'li click', onclick: () => editAddon(a) },
+        h('div', { class: 'grow' }, h('div', { style: { fontWeight: 600 } }, a.name, a.active ? null : h('span', { class: 'chip', style: { marginLeft: '6px' } }, 'hidden')),
+          h('div', { class: 'small muted' }, a.categories.length ? 'For ' + a.categories.join(', ') : 'For all items')),
+        h('b', { class: 'num' }, '+' + money(a.price))))) : h('p', { class: 'muted' }, 'No add-ons yet.'));
+    } else if (tab === 'deals') {
+      const deals = d.deals.filter((x) => x.active);
+      page.append(h('div', { class: 'row', style: { marginBottom: '10px' } }, h('p', { class: 'muted grow', style: { margin: 0 } }, 'A set of items sold together at one price.'),
+        h('button', { class: 'btn primary', onclick: () => editDeal(null) }, 'Add meal deal')),
+      deals.length ? h('div', { class: 'list' }, deals.map((x) => h('div', { class: 'li' },
+        h('div', { class: 'grow', style: { cursor: 'pointer' }, onclick: () => editDeal(x) }, h('div', { style: { fontWeight: 600 } }, x.name),
+          h('div', { class: 'small muted' }, x.item_ids.map((id) => (itemById(id) || {}).name || '?').join(' + '))),
+        h('b', { class: 'num' }, money(x.price)),
+        h('button', { class: 'btn small' + (x.sold_out ? ' danger' : ''), onclick: () => guard(() => api('POST', `/api/deals/${x.id}/soldout`, { sold_out: !x.sold_out })) }, x.sold_out ? 'Sold out' : 'Available')))) : h('p', { class: 'muted' }, 'No meal deals yet.'));
+    } else if (tab === 'menus') {
+      const useMenu = (id) => guard(() => api('POST', `/api/menus/${id}/activate`), 'Menu switched');
+      page.append(h('div', { class: 'row', style: { marginBottom: '10px' } }, h('p', { class: 'muted grow', style: { margin: 0 } }, 'Save a menu for each kind of event and switch with one tap.'),
+        h('button', { class: 'btn primary', onclick: () => editMenu(null) }, 'New menu')),
+      h('div', { class: 'list' },
+        h('div', { class: 'li' }, h('div', { class: 'grow' }, h('div', { style: { fontWeight: 600 } }, 'All items'), h('div', { class: 'small muted' }, 'Every item and meal deal')),
+          !activeMenu ? h('span', { class: 'chip good' }, 'in use') : h('button', { class: 'btn small primary', onclick: () => useMenu(0) }, 'Use')),
+        d.menus.map((m) => h('div', { class: 'li' },
+          h('div', { class: 'grow', style: { cursor: 'pointer' }, onclick: () => editMenu(m) }, h('div', { style: { fontWeight: 600 } }, m.name),
+            h('div', { class: 'small muted' }, `${m.item_ids.length} items, ${m.deal_ids.length} deals · tap to edit`)),
+          activeMenu && activeMenu.id === m.id ? h('span', { class: 'chip good' }, 'in use') : h('button', { class: 'btn small primary', onclick: () => useMenu(m.id) }, 'Use')))));
+    } else if (tab === 'stock') {
+      const rows = d.items.filter((i) => i.active).map((i) => ({ i, track: h('input', { type: 'checkbox', checked: i.track_stock }),
+        stock: h('input', { type: 'number', inputmode: 'numeric', value: i.stock, style: { minHeight: '40px', maxWidth: '90px' } }),
+        low: h('input', { type: 'number', inputmode: 'numeric', value: i.low_stock, style: { minHeight: '40px', maxWidth: '80px' } }) }));
+      page.append(
+        h('p', { class: 'muted' }, 'Tick the items that can run out and type how many you have, for example 80 burger buns. The count goes down with each sale. You get a warning when it is low, and the item shows sold out at zero.'),
+        h('div', { class: 'tablewrap' }, h('table', null,
+          h('tr', null, h('th', null, 'Track'), h('th', null, 'Item'), h('th', null, 'Count now'), h('th', null, 'Warn at'), h('th', { class: 'r' }, 'Sold since count')),
+          rows.map((r) => h('tr', null, h('td', null, r.track), h('td', null, r.i.name), h('td', null, r.stock), h('td', null, r.low),
+            h('td', { class: 'r' }, r.i.track_stock ? Math.max(0, r.i.start_stock - r.i.stock) : ''))))),
+        h('button', { class: 'btn primary big block', style: { marginTop: '12px' }, onclick: async () => {
+          const items = rows.map((r) => ({ id: r.i.id, track_stock: r.track.checked, stock: Number(r.stock.value) || 0, low_stock: Number(r.low.value) || 0 }));
+          if (await guard(() => api('POST', '/api/stock', { items }), 'Stock counts saved')) { await loadBoot(); show('menu'); }
+        } }, 'Save stock counts'),
+        h('p', { class: 'small muted' }, 'Saving sets these as the starting counts. The leftover counts are kept with each closed day under Day.'));
+    }
+  }
+
+  function resizePhoto(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        const max = 360;
+        const scale = Math.min(1, max / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        resolve(c.toDataURL('image/jpeg', 0.8));
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not read that picture.')); };
+      img.src = url;
+    });
+  }
+
+  function editItem(item) {
+    const it = item || { name: '', price: 0, category: categories()[0] || 'food', barcode: '', allergens: [], tax_rate: null, track_stock: false, stock: 0, low_stock: 5, sold_out: false };
+    modal((box, close) => {
+      const name = h('input', { value: it.name, placeholder: 'e.g. Cheese scone' });
+      const price = h('input', { inputmode: 'decimal', value: item ? moneyInput(it.price) : '', placeholder: '0.00' });
+      const cats = [...new Set([...categories(), it.category])];
+      const cat = h('select', null, cats.map((c) => h('option', { value: c, selected: c === it.category }, c)));
+      const code = h('input', { value: it.barcode || '', placeholder: 'Scan or type (optional)' });
+      const rate = h('input', { inputmode: 'decimal', value: it.tax_rate == null ? '' : it.tax_rate, placeholder: `Default ${defaultRate()}%` });
+      let allergens = it.allergens.slice();
+      const algBox = h('div', { class: 'chipset' });
+      const drawAlg = () => algBox.replaceChildren(...allergenList().map((a) => h('button', { class: 'btn small' + (allergens.includes(a) ? ' on' : ''), onclick: () => {
+        allergens = allergens.includes(a) ? allergens.filter((x) => x !== a) : [...allergens, a]; drawAlg();
+      } }, a)));
+      drawAlg();
+      const track = h('input', { type: 'checkbox', checked: it.track_stock });
+      const stock = h('input', { type: 'number', inputmode: 'numeric', value: it.stock });
+      const low = h('input', { type: 'number', inputmode: 'numeric', value: it.low_stock });
+      const soldOut = h('input', { type: 'checkbox', checked: it.sold_out });
+      const photoIn = h('input', { type: 'file', accept: 'image/*' });
+      let photoData;
+      const prev = h('div', { class: 'thumb', style: { width: '72px', height: '72px', borderRadius: '10px', backgroundSize: 'cover', backgroundPosition: 'center', background: 'var(--panel2)' } });
+      if (item && item.has_photo) prev.style.backgroundImage = `url(/api/photo/${item.id}?v=${item.photo_v})`;
+      photoIn.addEventListener('change', async () => {
+        if (!photoIn.files[0]) return;
+        try { photoData = await resizePhoto(photoIn.files[0]); prev.style.backgroundImage = `url(${photoData})`; } catch (e) { toast(e.message, 'bad'); }
+      });
+      box.append(head(item ? 'Edit item' : 'New item', close),
+        h('label', null, 'Name'), name,
+        h('div', { class: 'grid2' }, h('div', null, h('label', null, 'Price'), price), h('div', null, h('label', null, 'Category'), cat)),
+        h('div', { class: 'grid2' }, h('div', null, h('label', null, 'Barcode'), code), h('div', null, h('label', null, `${settings().tax_name || 'Tax'} rate %`), rate)),
+        h('label', null, 'Allergens'), algBox,
+        h('label', null, 'Photo (optional)'), h('div', { class: 'row' }, prev, h('div', { class: 'grow' }, photoIn),
+          item && item.has_photo ? h('button', { class: 'btn small', onclick: () => { photoData = ''; prev.style.backgroundImage = ''; } }, 'Remove') : null),
+        h('label', { class: 'check' }, track, 'Count stock for this item'),
+        h('div', { class: 'grid2' }, h('div', null, h('label', null, 'In stock'), stock), h('div', null, h('label', null, 'Warn when this many left'), low)),
+        h('label', { class: 'check' }, soldOut, 'Sold out'),
+        h('div', { class: 'grid2', style: { marginTop: '14px' } },
+          item ? h('button', { class: 'btn big danger', onclick: async () => {
+            if (!(await confirmBox(`Delete ${item.name}?`, { ok: 'Delete', detail: 'Past sales keep the item name.' }))) return;
+            if (await guard(() => api('DELETE', '/api/items/' + item.id), 'Deleted')) close();
+          } }, 'Delete') : h('button', { class: 'btn big', onclick: close }, 'Cancel'),
+          h('button', { class: 'btn big primary', onclick: async () => {
+            const p = C.parseMoney(price.value);
+            if (!name.value.trim()) { toast('Enter a name', 'bad'); return; }
+            if (!(p >= 0)) { toast('Enter a price', 'bad'); return; }
+            const body = { name: name.value, price: p, category: cat.value, barcode: code.value, tax_rate: rate.value === '' ? null : Number(rate.value),
+              allergens, track_stock: track.checked, low_stock: Number(low.value) || 0, sold_out: soldOut.checked };
+            if (!item || Number(stock.value) !== item.stock) body.stock = Number(stock.value) || 0;
+            const saved = await guard(() => api(item ? 'PUT' : 'POST', '/api/items' + (item ? '/' + item.id : ''), body));
+            if (!saved) return;
+            if (photoData !== undefined) await guard(() => api('PUT', `/api/items/${saved.id}/photo`, { data: photoData || null }));
+            toast('Saved', 'good');
+            close();
+          } }, 'Save')));
+      if (!item) setTimeout(() => name.focus(), 50);
+    });
+  }
+  function editAddon(a) {
+    a = a || { name: '', price: 0, categories: [], active: true };
+    modal((box, close) => {
+      const name = h('input', { value: a.name, placeholder: 'e.g. Extra cheese' });
+      const price = h('input', { inputmode: 'decimal', value: a.id ? moneyInput(a.price) : '', placeholder: '0.00' });
+      let cats = a.categories.slice();
+      const catBox = h('div', { class: 'chipset' });
+      const draw = () => catBox.replaceChildren(...[...categories(), 'deal'].map((c) => h('button', { class: 'btn small' + (cats.includes(c) ? ' on' : ''), onclick: () => {
+        cats = cats.includes(c) ? cats.filter((x) => x !== c) : [...cats, c]; draw();
+      } }, c === 'deal' ? 'meal deals' : c)));
+      draw();
+      const active = h('input', { type: 'checkbox', checked: a.active });
+      box.append(head(a.id ? 'Edit add-on' : 'New add-on', close), h('label', null, 'Name'), name, h('label', null, 'Extra price'), price,
+        h('label', null, 'Offer it for (none picked = all items)'), catBox,
+        h('label', { class: 'check' }, active, 'Show this add-on'),
+        h('div', { class: 'grid2', style: { marginTop: '14px' } },
+          a.id ? h('button', { class: 'btn big danger', onclick: async () => {
+            if (!(await confirmBox(`Delete ${a.name}?`, { ok: 'Delete' }))) return;
+            if (await guard(() => api('DELETE', '/api/addons/' + a.id), 'Deleted')) close();
+          } }, 'Delete') : h('button', { class: 'btn big', onclick: close }, 'Cancel'),
+          h('button', { class: 'btn big primary', onclick: async () => {
+            if (await guard(() => api('POST', '/api/addons' + (a.id ? '/' + a.id : ''), { name: name.value, price: C.parseMoney(price.value), categories: cats, active: active.checked }), 'Saved')) close();
+          } }, 'Save')));
+    });
+  }
+  function itemPicker(selected) {
+    let sel = selected.slice();
+    const box = h('div', { class: 'chipset' });
+    const draw = () => box.replaceChildren(...S.data.items.filter((i) => i.active).map((i) => h('button', { class: 'btn small' + (sel.includes(i.id) ? ' on' : ''), onclick: () => {
+      sel = sel.includes(i.id) ? sel.filter((x) => x !== i.id) : [...sel, i.id]; draw();
+    } }, i.name)));
+    draw();
+    return { el: box, get: () => sel };
+  }
+  function editDeal(x) {
+    x = x || { name: '', price: 0, item_ids: [], tax_rate: null };
+    modal((box, close) => {
+      const name = h('input', { value: x.name, placeholder: 'e.g. Coffee and croissant' });
+      const price = h('input', { inputmode: 'decimal', value: x.id ? moneyInput(x.price) : '', placeholder: '0.00' });
+      const rate = h('input', { inputmode: 'decimal', value: x.tax_rate == null ? '' : x.tax_rate, placeholder: `Default ${defaultRate()}%` });
+      const pick = itemPicker(x.item_ids);
+      box.append(head(x.id ? 'Edit meal deal' : 'New meal deal', close), h('label', null, 'Name'), name,
+        h('div', { class: 'grid2' }, h('div', null, h('label', null, 'Deal price'), price), h('div', null, h('label', null, `${settings().tax_name || 'Tax'} rate %`), rate)),
+        h('label', null, 'Items in the deal'), pick.el,
+        h('div', { class: 'grid2', style: { marginTop: '14px' } },
+          x.id ? h('button', { class: 'btn big danger', onclick: async () => {
+            if (!(await confirmBox(`Delete ${x.name}?`, { ok: 'Delete' }))) return;
+            if (await guard(() => api('DELETE', '/api/deals/' + x.id), 'Deleted')) close();
+          } }, 'Delete') : h('button', { class: 'btn big', onclick: close }, 'Cancel'),
+          h('button', { class: 'btn big primary', onclick: async () => {
+            if (await guard(() => api('POST', '/api/deals' + (x.id ? '/' + x.id : ''), { name: name.value, price: C.parseMoney(price.value), item_ids: pick.get(), tax_rate: rate.value === '' ? null : Number(rate.value), sold_out: x.sold_out }), 'Saved')) close();
+          } }, 'Save')));
+    }, { cls: 'wide' });
+  }
+  function editMenu(m) {
+    m = m || { name: '', item_ids: S.data.items.filter((i) => i.active).map((i) => i.id), deal_ids: [] };
+    modal((box, close) => {
+      const name = h('input', { value: m.name, placeholder: 'e.g. Summer market' });
+      const items = itemPicker(m.item_ids);
+      let deals = m.deal_ids.slice();
+      const dealBox = h('div', { class: 'chipset' });
+      const drawDeals = () => dealBox.replaceChildren(...S.data.deals.filter((d) => d.active).map((d) => h('button', { class: 'btn small' + (deals.includes(d.id) ? ' on' : ''), onclick: () => {
+        deals = deals.includes(d.id) ? deals.filter((z) => z !== d.id) : [...deals, d.id]; drawDeals();
+      } }, d.name)));
+      drawDeals();
+      box.append(head(m.id ? 'Edit menu' : 'New menu', close), h('label', null, 'Name'), name,
+        h('label', null, 'Items on this menu'), items.el, h('label', null, 'Meal deals on this menu'), dealBox,
+        h('div', { class: 'grid2', style: { marginTop: '14px' } },
+          m.id ? h('button', { class: 'btn big danger', onclick: async () => {
+            if (!(await confirmBox(`Delete the ${m.name} menu?`, { ok: 'Delete', detail: 'The items stay; only this saved menu is removed.' }))) return;
+            if (await guard(() => api('DELETE', '/api/menus/' + m.id), 'Deleted')) close();
+          } }, 'Delete') : h('button', { class: 'btn big', onclick: close }, 'Cancel'),
+          h('button', { class: 'btn big primary', onclick: async () => {
+            if (await guard(() => api('POST', '/api/menus' + (m.id ? '/' + m.id : ''), { name: name.value, item_ids: items.get(), deal_ids: deals }), 'Saved')) close();
+          } }, 'Save')));
+    }, { cls: 'wide' });
+  }
+
+  // ======================================================================
+  // SETTINGS
+  // ======================================================================
+  function viewSettings(root) {
+    const page = h('div', { class: 'page', style: { maxWidth: '760px' } });
+    root.append(page);
+    const st = settings();
+
+    // --- this device ---
+    const devName = h('input', { value: S.deviceName });
+    devName.addEventListener('change', () => { S.deviceName = devName.value.trim() || S.deviceName; LS.set('deviceName', S.deviceName); });
+    const choice = (key, opts, after) => {
+      const box = h('div', { class: 'chipset' });
+      const draw = () => box.replaceChildren(...opts.map(([v, l]) => h('button', { class: 'btn' + (String(dev[key]) === String(v) ? ' on' : ''), onclick: () => {
+        dev[key] = v; saveDev(); draw(); if (after) after();
+      } }, l)));
+      draw();
+      return box;
+    };
+    const chars = h('input', { type: 'number', inputmode: 'numeric', value: dev.chars, min: 16, max: 64, style: { maxWidth: '120px' } });
+    chars.addEventListener('change', () => { dev.chars = Math.max(16, Math.min(64, Number(chars.value) || 32)); saveDev(); });
+    const autoPrint = h('input', { type: 'checkbox', checked: dev.autoPrint });
+    autoPrint.addEventListener('change', () => { dev.autoPrint = autoPrint.checked; saveDev(); });
+    const cut = h('input', { type: 'checkbox', checked: dev.cut });
+    cut.addEventListener('change', () => { dev.cut = cut.checked; saveDev(); });
+    const sound = h('input', { type: 'checkbox', checked: dev.sound });
+    sound.addEventListener('change', () => { dev.sound = sound.checked; saveDev(); if (dev.sound) beep(); });
+    const printHelp = h('p', { class: 'small muted' });
+    const drawPrintHelp = () => {
+      printHelp.textContent = {
+        browser: 'Uses this device\'s print dialog. Install the printer driver on the laptop, choose the printer and set the paper to 58 mm with no margins.',
+        laptop: 'Sends the receipt to the printer connected to the laptop. Works from the phone too. Set it up under "Printer on the laptop" below.',
+        bluetooth: 'Connects straight to a Bluetooth (BLE) printer with Chrome. Works on the laptop. On a phone it needs a secure (https) address, so use "Through the laptop" there.',
+        serial: 'For a printer that shows up as a COM or serial port (USB or paired Bluetooth). Chrome or Edge on the laptop only.',
+        none: 'No printing on this device.',
+      }[dev.printMode] || '';
+    };
+    drawPrintHelp();
+    const sample = {
+      id: 'test', order_no: 165, invoice_no: 65, reg_no: (S.data.device || {}).reg_no || 1, created_at: new Date().toISOString(), staff_name: S.data.me.name,
+      lines: [{ kind: 'item', name: 'Soft serve cone', qty: 1, unit_price: 60, addons: [] }, { kind: 'item', name: 'Hot apple pie', qty: 1, unit_price: 230, addons: [] },
+        { kind: 'item', name: 'Small coffee frappe', qty: 1, unit_price: 395, addons: [] }],
+      subtotal: 685, discount_amount: 0, total: 685, tax_total: 62, taxes: [{ rate: 10, gross: 685, tax: 62, net: 623 }], payment_method: 'card',
+    };
+    page.append(h('div', { class: 'card' },
+      h('h2', null, 'This device'),
+      h('label', null, 'Device name'), devName,
+      h('label', null, 'Screen'), choice('theme', [['light', 'Light'], ['dark', 'Dark (evening)'], ['contrast', 'High contrast (sunlight)']], applyTheme),
+      h('label', null, 'Text size'), choice('size', [['normal', 'Normal'], ['large', 'Large']], applyTheme),
+      h('label', { class: 'check' }, sound, 'Sound alert for each new order'),
+      h('h3', { style: { marginTop: '16px' } }, 'Receipt printing'),
+      choice('printMode', [['browser', 'Print dialog'], ['laptop', 'Through the laptop'], ['bluetooth', 'Bluetooth'], ['serial', 'USB / serial'], ['none', 'Off']], drawPrintHelp),
+      printHelp,
+      h('label', null, 'Paper width'), choice('paper', [['58', '58 mm (SK58)'], ['80', '80 mm'], ['40', '40 mm']], () => { dev.chars = R.PAPER[dev.paper].chars; chars.value = dev.chars; saveDev(); }),
+      h('label', null, 'Characters per line (32 for 58 mm paper)'), chars,
+      h('label', { class: 'check' }, autoPrint, 'Print a receipt after every sale'),
+      h('label', { class: 'check' }, cut, 'Cut the paper (only for printers with a cutter)'),
+      h('div', { class: 'row', style: { marginTop: '8px' } },
+        h('button', { class: 'btn', onclick: () => printSale(sample) }, 'Test print'),
+        dev.printMode === 'bluetooth' ? h('button', { class: 'btn', onclick: () => guard(() => R.bleConnect(), 'Printer connected') }, 'Connect printer') : null)));
+
+    // --- phone link ---
+    const lan = (S.data.lan || []);
+    page.append(h('div', { class: 'card' },
+      h('h2', null, 'Open the till on a phone'),
+      h('p', null, 'Connect the phone to the same Wi-Fi as the laptop (or to the laptop\'s own hotspot), then open this address in the phone\'s browser:'),
+      lan.length ? lan.map((u) => {
+        let svg = '';
+        try { const q = window.qrcode(0, 'M'); q.addData(u); q.make(); svg = q.createSvgTag({ cellSize: 5, margin: 2, scalable: true }); } catch (_) { /* ignore */ }
+        return h('div', { class: 'row', style: { alignItems: 'flex-start', marginBottom: '10px' } },
+          h('div', { class: 'qr', style: { width: '160px' }, html: svg }), h('div', { class: 'grow' }, h('div', { style: { fontSize: '1.3em', fontWeight: 700, wordBreak: 'break-all' } }, u)));
+      }) : h('p', { class: 'muted' }, 'This laptop has no network address yet. Turn on Wi-Fi or the hotspot.'),
+      h('p', { class: 'small muted' }, 'To add an icon to the home screen: on Android tap the browser menu then "Add to Home screen"; on iPhone tap Share then "Add to Home Screen".')));
+
+    if (isOwner()) {
+      // --- shop & receipt ---
+      const f = {};
+      const field = (k, label, attrs) => { f[k] = h('input', Object.assign({ value: st[k] || '' }, attrs || {})); return h('div', null, h('label', null, label), f[k]); };
+      const catsIn = h('input', { value: categories().join(', ') });
+      const algIn = h('textarea', { value: allergenList().join(', ') });
+      page.append(h('div', { class: 'card' },
+        h('h2', null, 'Shop and receipt'),
+        field('shop_name', 'Shop name'),
+        field('shop_address', 'Address'),
+        h('div', { class: 'grid2' }, field('shop_phone', 'Phone'), field('shop_email', 'Email')),
+        h('div', { class: 'grid2' }, field('tax_id_label', 'Tax number label (e.g. ABN, VAT No)'), field('tax_id', 'Tax number')),
+        h('div', { class: 'grid3' }, field('tax_name', 'Tax name (GST, VAT)'), field('default_tax_rate', 'Default tax rate %', { inputmode: 'decimal' }), field('currency', 'Currency sign')),
+        field('total_label', 'Total line on the receipt (e.g. Take-Out Total)'),
+        field('receipt_footer', 'Message at the bottom of the receipt'),
+        h('label', null, 'Categories (comma between each)'), catsIn,
+        h('label', null, 'Allergen list (comma between each)'), algIn,
+        h('p', { class: 'small muted' }, 'Prices include tax. The receipt shows how much tax is inside the total.'),
+        h('button', { class: 'btn primary', onclick: async () => {
+          const body = {};
+          for (const k of Object.keys(f)) body[k] = f[k].value.trim();
+          body.categories = JSON.stringify(catsIn.value.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean));
+          body.allergens = JSON.stringify(algIn.value.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean));
+          if (await guard(() => api('PUT', '/api/settings', body), 'Saved')) await loadBoot();
+        } }, 'Save shop details')));
+
+      // --- laptop printer ---
+      const target = h('input', { value: st.printer_target || '', placeholder: 'e.g. COM5 or /dev/usb/lp0' });
+      page.append(h('div', { class: 'card' },
+        h('h2', null, 'Printer on the laptop'),
+        h('p', { class: 'muted' }, 'Used when a device prints "Through the laptop". The app sends raw receipt data (ESC/POS) to this printer.'),
+        h('label', null, 'Printer port or command'), target,
+        h('div', { class: 'small muted', html:
+          'Windows, Bluetooth or USB printer that has a COM port: <b>COM5</b> (see Device Manager, Ports).<br>' +
+          'Windows printer shared as SK58: <b>cmd:copy /b {file} \\\\localhost\\SK58</b><br>' +
+          'macOS: <b>/dev/cu.SK58</b> (paired Bluetooth) or <b>cmd:lp -d SK58 -o raw {file}</b><br>' +
+          'Linux: <b>/dev/usb/lp0</b>, <b>/dev/rfcomm0</b> or <b>cmd:lp -d SK58 -o raw {file}</b>' }),
+        h('div', { class: 'row', style: { marginTop: '10px' } },
+          h('button', { class: 'btn primary', onclick: async () => {
+            let v = target.value.trim();
+            if (/^COM\d+$/i.test(v)) v = `cmd:copy /b {file} ${v.toUpperCase()}`;
+            target.value = v;
+            await guard(() => api('PUT', '/api/settings', { printer_target: v }), 'Saved');
+          } }, 'Save'),
+          h('button', { class: 'btn', onclick: () => guard(() => api('POST', '/api/print', { data: b64(R.toEscPos(R.build(sample, settings(), { chars: Number(dev.chars) || 32 }), Number(dev.chars) || 32, { cut: dev.cut })) }, { timeout: 25000 }), 'Sent to printer') }, 'Test print'))));
+
+      // --- staff ---
+      const staffBox = h('div', null, h('p', { class: 'muted' }, 'Loading...'));
+      const loadStaff = async () => {
+        const list = await guard(() => api('GET', '/api/staff'));
+        if (!list) return;
+        staffBox.replaceChildren(h('div', { class: 'list' }, list.map((p) => h('div', { class: 'li click', onclick: () => editStaff(p, loadStaff) },
+          h('div', { class: 'grow' }, h('div', { style: { fontWeight: 600 } }, p.name), h('div', { class: 'small muted' }, p.role + (p.active ? '' : ' · switched off'))),
+          h('span', { class: 'small muted' }, 'Edit')))));
+      };
+      page.append(h('div', { class: 'card' },
+        h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'People and PINs'), h('button', { class: 'btn primary', onclick: () => editStaff(null, loadStaff) }, 'Add person')),
+        h('p', { class: 'muted small' }, 'Each person has their own PIN. Their name goes on every sale they take. Owners can also change settings and restore backups.'),
+        staffBox));
+      loadStaff();
+
+      // --- backup ---
+      const bdir = h('input', { value: st.backup_dir || '', placeholder: 'e.g. E:\\TillBackup or /Volumes/USB/till' });
+      const btime = h('input', { type: 'time', value: st.backup_time || '23:30', style: { maxWidth: '160px' } });
+      const bInfo = h('div');
+      const bList = h('div');
+      const loadBackups = async () => {
+        const r = await guard(() => api('GET', '/api/backups'));
+        if (!r) return;
+        bInfo.replaceChildren(h('p', { class: 'small muted' }, 'Saving to: ' + r.dir),
+          r.last ? h('div', { class: r.last.warning ? 'warnbox' : 'goodbox' }, `Last backup ${new Date(r.last.at).toLocaleString()}` + (r.last.warning ? '. ' + r.last.warning : '')) : h('div', { class: 'warnbox' }, 'No backup yet.'));
+        bList.replaceChildren(r.list.length ? h('div', { class: 'list' }, r.list.slice(0, 30).map((b) => h('div', { class: 'li' },
+          h('div', { class: 'grow' }, h('div', { style: { wordBreak: 'break-all' } }, b.name), h('div', { class: 'small muted' }, `${new Date(b.modified).toLocaleString()} · ${(b.size / 1024).toFixed(0)} KB · ${b.dir}`)),
+          h('button', { class: 'btn small danger', onclick: () => doRestore(() => api('POST', '/api/restore', { name: b.name, dir: b.dir }, { timeout: 60000 })) }, 'Restore')))) : h('p', { class: 'muted' }, 'No backups found.'));
+      };
+      const upload = h('input', { type: 'file', accept: '.db,application/octet-stream' });
+      upload.addEventListener('change', () => {
+        const file = upload.files[0];
+        if (file) doRestore(() => api('POST', '/api/restore-upload', file, { timeout: 120000 }));
+        upload.value = '';
+      });
+      page.append(h('div', { class: 'card' },
+        h('h2', null, 'Backup and restore'),
+        h('p', { class: 'muted' }, 'A copy of the database is saved when you close the day and every evening at the time below. Point it at a USB stick or a synced folder so a lost laptop does not mean lost sales.'),
+        h('label', null, 'Backup folder (leave empty for the till\'s own data/backups folder)'), bdir,
+        h('label', null, 'Daily backup time'), btime,
+        h('div', { class: 'row', style: { marginTop: '10px' } },
+          h('button', { class: 'btn primary', onclick: async () => { if (await guard(() => api('PUT', '/api/settings', { backup_dir: bdir.value.trim(), backup_time: btime.value || '23:30' }), 'Saved')) loadBackups(); } }, 'Save'),
+          h('button', { class: 'btn', onclick: async () => { const r = await guard(() => api('POST', '/api/backup', undefined, { timeout: 60000 })); if (r) { toast(r.warning || 'Backup saved', r.warning ? 'bad' : 'good'); loadBackups(); } } }, 'Back up now'),
+          h('a', { class: 'btn', href: '/api/backup/download?token=' + encodeURIComponent(S.token) }, 'Download a copy')),
+        bInfo,
+        h('h3', { style: { marginTop: '14px' } }, 'Restore'),
+        h('p', { class: 'small muted' }, 'Restoring replaces all sales, menu and settings with the backup. The current data is backed up first.'),
+        bList,
+        h('label', null, 'Or restore from a backup file'), upload));
+      loadBackups();
+    }
+
+    page.append(h('div', { class: 'card' },
+      h('h2', null, 'Signed in as ' + S.data.me.name),
+      h('p', { class: 'small muted' }, `Register #${(S.data.device || {}).reg_no || '?'} · ${S.online ? 'connected to the laptop' : 'offline'}`),
+      h('button', { class: 'btn', onclick: switchUser }, 'Lock and switch person')));
+  }
+  async function doRestore(fn) {
+    if (!(await confirmBox('Restore this backup?', { ok: 'Restore', detail: 'All current data is replaced. A safety backup of the current data is made first.' }))) return;
+    const r = await guard(fn);
+    if (r) { toast('Restored. Reloading...', 'good'); setTimeout(() => location.reload(), 1200); }
+  }
+  function editStaff(p, done) {
+    p = p || { name: '', role: 'staff', active: true };
+    modal((box, close) => {
+      const name = h('input', { value: p.name });
+      const pin = h('input', { inputmode: 'numeric', type: 'password', placeholder: p.id ? 'Leave empty to keep the PIN' : '4 to 8 digits' });
+      const role = h('select', null, h('option', { value: 'staff', selected: p.role === 'staff' }, 'Staff'), h('option', { value: 'owner', selected: p.role === 'owner' }, 'Owner'));
+      const active = h('input', { type: 'checkbox', checked: p.active });
+      box.append(head(p.id ? 'Edit person' : 'New person', close), h('label', null, 'Name'), name, h('label', null, 'PIN'), pin, h('label', null, 'Role'), role,
+        p.id ? h('label', { class: 'check' }, active, 'Can sign in') : null,
+        h('button', { class: 'btn primary big block', style: { marginTop: '12px' }, onclick: async () => {
+          const body = { name: name.value, role: role.value, active: active.checked };
+          if (pin.value) body.pin = pin.value;
+          if (!p.id && !pin.value) { toast('Choose a PIN', 'bad'); return; }
+          if (await guard(() => api(p.id ? 'PUT' : 'POST', '/api/staff' + (p.id ? '/' + p.id : ''), body), 'Saved')) { close(); done(); }
+        } }, 'Save'));
+    });
+  }
+
+  // ======================================================================
+  // START
+  // ======================================================================
+  async function start() {
+    applyTheme();
+    if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
+    let status;
+    try {
+      status = await api('GET', '/api/status', undefined, { noAuthRedirect: true, timeout: 5000 });
+    } catch (e) {
+      if (S.token && S.data) { renderApp(); connectStream(); return; } // keep selling offline
+      app.replaceChildren(h('div', { class: 'login' }, h('h1', null, 'Cannot reach the till'),
+        h('p', null, 'Check that the till is running on the laptop and that this device is on the same Wi-Fi.'),
+        h('button', { class: 'btn primary big block', onclick: () => location.reload() }, 'Try again')));
+      return;
+    }
+    if (!status.setup_done) { renderSetup(); return; }
+    if (!S.token) { renderLogin(); return; }
+    try {
+      await loadBoot();
+    } catch (e) {
+      if (e.status === 401) return; // signOutLocal already showed the PIN screen
+      if (!S.data) { renderLogin(e.message); return; }
+    }
+    connectStream();
+    renderApp();
+    refreshQueue();
+    flushOutbox();
+  }
+  window.addEventListener('beforeunload', (e) => {
+    if (S.outbox.length) { e.preventDefault(); e.returnValue = ''; }
+  });
+  start();
+})();

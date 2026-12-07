@@ -1,0 +1,12 @@
+{
+  "name": "bakery-till",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Order and receipt till for a small bakery or cafe. Runs on one laptop, phones connect over Wi-Fi.",
+  "main": "server/server.js",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node server/server.js --open"
+  },
+  "license": "MIT"
+}

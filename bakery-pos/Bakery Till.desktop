@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Bakery Till
+Comment=Start the bakery till
+Exec=sh -c 'cd "$(dirname "%k")" && x-terminal-emulator -e ./start-till-linux.sh || ./start-till-linux.sh'
+Terminal=true
+Icon=utilities-terminal

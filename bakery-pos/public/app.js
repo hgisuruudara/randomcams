@@ -73,7 +73,7 @@
     deviceName: LS.get('deviceName', null),
     data: LS.get('cache', null),
     online: false,
-    view: LS.get('view', 'order'),
+    view: new URLSearchParams(location.search).get('view') || LS.get('view', 'order'),
     cart: LS.get('cart', null) || newCart(),
     history: [],
     outbox: LS.get('outbox', []),
@@ -329,6 +329,45 @@
     if (meta) meta.content = dev.theme === 'dark' ? '#16130f' : dev.theme === 'contrast' ? '#000000' : '#8a4b1f';
   }
 
+  // ---------- install as an app (laptop) ----------
+  // Chrome and Edge offer to install the till as a desktop app when it is
+  // opened at http://localhost. We keep the browser's prompt and show our
+  // own Install button, so it is easy to find.
+  let installPrompt = null;
+  const isInstalled = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    installPrompt = e;
+    drawInstallButton();
+  });
+  window.addEventListener('appinstalled', () => {
+    installPrompt = null;
+    drawInstallButton();
+    toast('Installed. Open the till from its icon on the desktop or Start menu.', 'good');
+  });
+  async function installApp() {
+    if (!installPrompt) { installHelp(); return; }
+    installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === 'accepted') installPrompt = null;
+    drawInstallButton();
+  }
+  let installBtn = null;
+  function drawInstallButton() {
+    if (!installBtn) return;
+    installBtn.classList.toggle('hidden', !installPrompt || isInstalled());
+  }
+  function installHelp() {
+    modal((box, close) => {
+      box.append(head('Install the till on this laptop', close),
+        isInstalled() ? h('div', { class: 'goodbox' }, 'The till is already running as an installed app.') : null,
+        !window.isSecureContext ? h('div', { class: 'warnbox' }, 'Install from the laptop itself: open http://localhost:8080 there. Phones use the home screen shortcut instead.') : null,
+        h('p', null, 'In Edge, open the ... menu, then Apps, then "Install this site as an app". In Chrome, click the install icon at the right end of the address bar, or open the menu, then Cast, save and share, then "Install page as app".'),
+        h('p', null, 'The till then opens in its own window from the desktop and the Start menu, like any other Windows program. You can pin it to the taskbar.'),
+        h('p', { class: 'small muted' }, 'The till server must be running for the app to work. Run "Install Till (Windows)" once so the server starts by itself whenever Windows starts.'));
+    });
+  }
+
   // ---------- first run, sign in ----------
   const app = document.getElementById('app');
 
@@ -433,11 +472,13 @@
     mainEl = h('main', { class: 'main' });
     navEl = h('nav', { class: 'nav' });
     const who = h('button', { class: 'btn small', onclick: switchUser, title: 'Switch person' }, S.data.me.name);
+    installBtn = h('button', { class: 'btn small primary hidden', onclick: installApp }, 'Install app');
     app.replaceChildren(h('div', { class: 'shell' },
-      h('header', { class: 'topbar' }, titleEl, statusEl, who),
+      h('header', { class: 'topbar' }, titleEl, statusEl, installBtn, who),
       navEl, mainEl));
     drawNav();
     updateStatus();
+    drawInstallButton();
     show(S.view);
   }
   function drawNav() {
@@ -1755,6 +1796,13 @@
         h('button', { class: 'btn', onclick: () => printSale(sample) }, 'Test print'),
         dev.printMode === 'bluetooth' ? h('button', { class: 'btn', onclick: () => guard(() => R.bleConnect(), 'Printer connected') }, 'Connect printer') : null)));
 
+    // --- install on the laptop ---
+    page.append(h('div', { class: 'card' },
+      h('h2', null, 'Install on this laptop'),
+      isInstalled() ? h('div', { class: 'goodbox' }, 'Running as an installed app.')
+        : h('p', null, 'Install the till as an app so it opens in its own window from the desktop or Start menu, without the browser bar.'),
+      isInstalled() ? null : h('button', { class: 'btn primary', onclick: installApp }, installPrompt ? 'Install app' : 'How to install')));
+
     // --- phone link ---
     const lan = (S.data.lan || []);
     page.append(h('div', { class: 'card' },
@@ -1795,16 +1843,15 @@
         } }, 'Save shop details')));
 
       // --- laptop printer ---
-      const target = h('input', { value: st.printer_target || '', placeholder: 'e.g. COM5 or /dev/usb/lp0' });
+      const target = h('input', { value: st.printer_target || '', placeholder: 'e.g. COM5' });
       page.append(h('div', { class: 'card' },
         h('h2', null, 'Printer on the laptop'),
         h('p', { class: 'muted' }, 'Used when a device prints "Through the laptop". The app sends raw receipt data (ESC/POS) to this printer.'),
         h('label', null, 'Printer port or command'), target,
         h('div', { class: 'small muted', html:
-          'Windows, Bluetooth or USB printer that has a COM port: <b>COM5</b> (see Device Manager, Ports).<br>' +
-          'Windows printer shared as SK58: <b>cmd:copy /b {file} \\\\localhost\\SK58</b><br>' +
-          'macOS: <b>/dev/cu.SK58</b> (paired Bluetooth) or <b>cmd:lp -d SK58 -o raw {file}</b><br>' +
-          'Linux: <b>/dev/usb/lp0</b>, <b>/dev/rfcomm0</b> or <b>cmd:lp -d SK58 -o raw {file}</b>' }),
+          'Bluetooth SK58 paired with the laptop, or a USB printer with a COM port: type the port, for example <b>COM5</b>. ' +
+          'Find it in Bluetooth settings, More Bluetooth settings, COM Ports (use the Outgoing port), or in Device Manager under Ports.<br>' +
+          'Printer installed in Windows and shared as SK58: <b>cmd:copy /b {file} \\\\localhost\\SK58</b>' }),
         h('div', { class: 'row', style: { marginTop: '10px' } },
           h('button', { class: 'btn primary', onclick: async () => {
             let v = target.value.trim();
@@ -1830,7 +1877,7 @@
       loadStaff();
 
       // --- backup ---
-      const bdir = h('input', { value: st.backup_dir || '', placeholder: 'e.g. E:\\TillBackup or /Volumes/USB/till' });
+      const bdir = h('input', { value: st.backup_dir || '', placeholder: 'e.g. E:\\TillBackup' });
       const btime = h('input', { type: 'time', value: st.backup_time || '23:30', style: { maxWidth: '160px' } });
       const bInfo = h('div');
       const bList = h('div');
@@ -1907,6 +1954,7 @@
       if (S.token && S.data) { renderApp(); connectStream(); return; } // keep selling offline
       app.replaceChildren(h('div', { class: 'login' }, h('h1', null, 'Cannot reach the till'),
         h('p', null, 'Check that the till is running on the laptop and that this device is on the same Wi-Fi.'),
+        h('p', { class: 'muted' }, 'On the laptop: double-click "Start Till", or run "Install Till" once so it starts by itself with the laptop.'),
         h('button', { class: 'btn primary big block', onclick: () => location.reload() }, 'Try again')));
       return;
     }

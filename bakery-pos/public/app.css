@@ -256,3 +256,5 @@ input.invalid, select.invalid, textarea.invalid { border-color: var(--bad); box-
 details summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; font-weight: 600; }
 .print-preview .paper { background: #fff; display: flex; justify-content: center; padding: 3mm 0; box-shadow: 0 0 0 1px #ccc, 0 2px 8px rgba(0,0,0,.08); max-width: 100%; }
 .print-preview .paper canvas { box-shadow: none; max-width: 100%; }
+/* PIN boxes show dots without being password boxes, so browsers do not suggest passwords */
+.pin-input { -webkit-text-security: disc; text-security: disc; letter-spacing: .25em; }

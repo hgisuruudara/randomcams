@@ -1,7 +1,7 @@
 // Keeps a copy of the app so it opens even when the laptop server is
 // unreachable. Browsers only run this on the laptop itself (localhost)
 // or over HTTPS; on a phone over plain http:// it is skipped.
-const CACHE = 'till-v12';
+const CACHE = 'till-v13';
 const SHELL = ['/', '/index.html', '/app.css', '/app.js', '/receipt.js', '/shared/calc.js',
   '/vendor/qrcode.js', '/vendor/qrcode_UTF8.js', '/manifest.webmanifest', '/icons/favicon-64.png', '/brand/logo-256.webp', '/brand/receipt-logo.png',
   '/icons/icon-192.png', '/icons/icon-512.png', '/icons/maskable-512.png'];

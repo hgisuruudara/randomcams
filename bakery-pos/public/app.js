@@ -310,6 +310,9 @@
     }
     root.append(back);
     build(box, close);
+    // A dialog with boxes to fill in closes only with its own buttons: tapping outside it,
+    // or a browser pop-up over it, must not throw away what was typed.
+    if (box.querySelector('input:not([type=checkbox]):not([type=radio]), textarea')) opts.locked = true;
     return { close, box };
   }
   function head(title, close) {
@@ -447,6 +450,9 @@
   };
 
   // defs: [key, label, attrs, check, hint]
+  // PIN boxes are plain text boxes that show dots, not password boxes, so browsers do not
+  // offer saved passwords or "suggested" strong passwords in them.
+  const PIN_BOX = { type: 'text', class: 'pin-input', inputmode: 'numeric', pattern: '[0-9]*', maxlength: 8, autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', 'data-lpignore': 'true', 'data-1p-ignore': 'true' };
   function makeForm(defs) {
     const fields = {};
     const els = defs.map(([key, label, attrs, check, hint]) => {
@@ -537,7 +543,7 @@
       ['email', 'Email (optional)', { type: 'email', maxlength: 120, autocomplete: 'email' }, RULES.email, 'You can also sign in with your email.'],
       ['password', 'Password', { type: 'password', maxlength: 128, autocomplete: 'new-password' }, RULES.password(() => F.fields.username.input.value), 'At least 8 characters, with a letter and a number.'],
       ['password_confirm', 'Type the password again', { type: 'password', maxlength: 128, autocomplete: 'new-password' }, RULES.same(() => F.fields.password.input, 'The two passwords do not match.')],
-      ['pin', 'Quick PIN', { type: 'password', inputmode: 'numeric', maxlength: 8, autocomplete: 'off' }, RULES.pin, '4 to 8 digits. Unlocks the till on devices you have signed in on.'],
+      ['pin', 'Quick PIN', { ...PIN_BOX, autocomplete: 'off' }, RULES.pin, '4 to 8 digits. Unlocks the till on devices you have signed in on.'],
       ...(first ? [['sample', 'Add a sample bakery menu to try things out', { type: 'checkbox', checked: true }]] : []),
     ]);
     const btn = h('button', { type: 'button', class: 'btn primary big block', style: { marginTop: '14px' } }, first ? 'Create shop and account' : 'Ask to join');
@@ -1002,6 +1008,10 @@
     if (it) { addItem(it); return true; }
     return false;
   }
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t && t.classList && t.classList.contains('pin-input') && /\D/.test(t.value)) t.value = t.value.replace(/\D/g, '');
+  });
   // Enter in a text box sends its form, also in forms that have more than one box and
   // only type="button" buttons (browsers do not do that by themselves).
   document.addEventListener('keydown', (e) => {
@@ -1426,7 +1436,7 @@
       const F = makeForm([
         ['reason', 'Reason', { maxlength: 200, placeholder: 'Why is this order deleted?' }, (v) => (v.trim().length < 3 ? 'Enter a reason (at least 3 letters).' : '')],
         ['restock', 'Put the items back in stock', { type: 'checkbox', checked: !sale.refunded }],
-        ['approver_pin', 'Owner PIN to approve', { type: 'password', inputmode: 'numeric', maxlength: 8, autocomplete: 'off' }, (v) => (/^\d{4,8}$/.test(v) ? '' : 'An owner types their PIN here.')],
+        ['approver_pin', 'Owner PIN to approve', { ...PIN_BOX, autocomplete: 'off' }, (v) => (/^\d{4,8}$/.test(v) ? '' : 'An owner types their PIN here.')],
       ]);
       const quick = ['Test order', 'Entered by mistake', 'Duplicate order', 'Customer left before paying'].map((q) => h('button', { type: 'button', class: 'btn small', onclick: () => { F.fields.reason.input.value = q; F.fields.reason.input.dispatchEvent(new Event('input')); } }, q));
       const btn = h('button', { type: 'button', class: 'btn danger solid big block', style: { marginTop: '12px' } }, 'Delete order');
@@ -1437,6 +1447,11 @@
           const r = await api('POST', `/api/sales/${sale.id}/delete`, { reason: F.value('reason').trim(), restock: F.value('restock'), approver_pin: F.value('approver_pin') });
           toast(`Order ${orderLabel(sale)} deleted. Approved by ${r.approved_by}.`, 'good');
           close();
+          // off the queue at once, before the laptop's answer comes back
+          S.queue = S.queue.filter((x) => x.id !== sale.id);
+          S.localSales = S.localSales.filter((x) => x.id !== sale.id);
+          LS.set('localSales', S.localSales);
+          drawQueue();
           refreshQueue();
           refreshView('sales');
         } catch (e) {
@@ -1534,6 +1549,10 @@
         h('div', null, h('h3', null, `Ready to collect (${ready.length})`), ready.map(card)),
         h('div', null, h('h3', null, 'Collected (last 15 min)'), done.map(card))));
   }
+  // The queue also asks the laptop every 20 seconds, in case a live update was missed
+  // (a phone that slept, or Wi-Fi that dropped for a moment).
+  setInterval(() => { if (S.token && S.view === 'queue' && !document.hidden) refreshQueue(); }, 20000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.token && S.view === 'queue') refreshQueue(); });
   setInterval(() => {
     document.querySelectorAll('.wait[data-since]').forEach((el) => {
       const m = minsSince(el.dataset.since);
@@ -2445,8 +2464,8 @@
   function changePin(a) {
     formModal('Change PIN', [
       ...currentPw(a),
-      ['pin', 'New PIN', { type: 'password', inputmode: 'numeric', maxlength: 8 }, RULES.pin, '4 to 8 digits.'],
-      ['pin2', 'Type it again', { type: 'password', inputmode: 'numeric', maxlength: 8 }, (v) => (v !== document.getElementById('f-pin').value ? 'The two PINs do not match.' : '')],
+      ['pin', 'New PIN', { ...PIN_BOX }, RULES.pin, '4 to 8 digits.'],
+      ['pin2', 'Type it again', { ...PIN_BOX }, (v) => (v !== document.getElementById('f-pin').value ? 'The two PINs do not match.' : '')],
     ], 'Save PIN', async (F) => {
       await api('POST', '/api/account/pin', { current_password: a.has_password ? F.value('current_password') : undefined, pin: F.value('pin') });
       toast('PIN changed', 'good');
@@ -2479,7 +2498,7 @@
         ['username', 'Username', { value: p.username || '', maxlength: 30, autocapitalize: 'none' }, (v) => (isNew || v ? RULES.username(v) : '')],
         ['password', isNew ? 'Starting password' : 'New password', { type: 'password', maxlength: 128, autocomplete: 'new-password', placeholder: isNew ? '' : 'Leave empty to keep it' },
           (v) => (isNew || v ? RULES.password(() => F.fields.username.input.value)(v) : ''), isNew ? 'Give this to the person. They can change it in Settings.' : 'Use this when someone forgets their password. They are signed out everywhere.'],
-        ['pin', 'PIN', { type: 'password', inputmode: 'numeric', maxlength: 8, placeholder: isNew ? '4 to 8 digits' : 'Leave empty to keep the PIN' }, (v) => (isNew || v ? RULES.pin(v) : '')],
+        ['pin', 'PIN', { ...PIN_BOX, placeholder: isNew ? '4 to 8 digits' : 'Leave empty to keep the PIN' }, (v) => (isNew || v ? RULES.pin(v) : '')],
       ]);
       const role = h('select', { 'data-field': 'role' }, h('option', { value: 'staff', selected: p.role === 'staff' }, 'Staff'), h('option', { value: 'owner', selected: p.role === 'owner' }, 'Owner'));
       const active = h('input', { type: 'checkbox', checked: p.active });

@@ -18,6 +18,25 @@
   // size on any paper. Narrow paper gets fewer letters per line, not smaller ones.
   const TEXT_PX = { normal: 24, large: 28, xlarge: 34 };
 
+  // The black-and-white shop logo printed at the top of the receipt.
+  // It is loaded once; printing waits for it with logoReady().
+  const LOGO_SRC = '/brand/receipt-logo.png';
+  let logoImg = null;
+  let logoLoad = null;
+  function logoReady() {
+    if (!logoLoad) {
+      logoLoad = new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => { logoImg = img; resolve(true); };
+        img.onerror = () => resolve(false);
+        img.src = LOGO_SRC;
+      });
+    }
+    return logoLoad;
+  }
+  // Logo width as a share of the printable width.
+  const LOGO_SIZE = { small: 0.6, large: 1 };
+
   function pad2(n) { return String(n).padStart(2, '0'); }
   function fmtDate(iso) {
     const d = new Date(iso);
@@ -174,6 +193,14 @@
 
     const ops = [];
     let y = 6;
+    // logo first, centred
+    const logoShare = LOGO_SIZE[o.logo];
+    if (logoShare && logoImg) {
+      const lw = Math.round(inner * logoShare);
+      const lh = Math.round(lw * logoImg.naturalHeight / logoImg.naturalWidth);
+      ops.push({ logo: true, x: Math.round((W - lw) / 2), y, w: lw, h: lh });
+      y += lh + 8;
+    }
     // Shrink one line only if it is still too wide (a long date or number on narrow paper).
     const line = (t, px, bold, x, align) => {
       let size = px;
@@ -237,6 +264,7 @@
     g.lineJoin = 'round';
     for (const op of ops) {
       if (op.rule) { g.fillRect(side, op.y, inner, 3); continue; }
+      if (op.logo) { g.drawImage(logoCanvas(op.w, op.h, o.darkness), op.x, op.y); continue; }
       g.font = font(op.px, op.bold);
       g.textAlign = op.align;
       g.fillText(op.t, op.x, op.y);
@@ -246,12 +274,25 @@
     return cv;
   }
 
+  // The logo scaled to print size. Its fine lines turn grey when made smaller,
+  // so it gets a lighter cut-off than text, and thin lines stay black.
+  function logoCanvas(w, h, darkness) {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(logoImg, 0, 0, w, h);
+    threshold(g, w, h, darkness === 'darkest' ? 225 : darkness === 'normal' ? 185 : 205);
+    return c;
+  }
+
   // Turn grey edges into black or white, so the printer does not dither them into faint dots.
-  function threshold(g, W, H) {
+  function threshold(g, W, H, cut = 170) {
     const img = g.getImageData(0, 0, W, H);
     const d = img.data;
     for (let i = 0; i < d.length; i += 4) {
-      const v = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 < 170 ? 0 : 255;
+      const v = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 < cut ? 0 : 255;
       d[i] = d[i + 1] = d[i + 2] = v;
       d[i + 3] = 255;
     }
@@ -310,7 +351,8 @@
         }
       }
     }
-    b.push(ESC, 0x61, 0, ESC, 0x64, 4); // feed so the paper can be torn off
+    b.push(ESC, 0x61, 0);
+    if (!o.noFeed) b.push(ESC, 0x64, 4); // feed so the paper can be torn off
     if (o.cut) b.push(GS, 0x56, 0x42, 0x00);
     return new Uint8Array(b);
   }
@@ -383,7 +425,15 @@
   // One call for the app: bytes for a thermal printer, from the device settings.
   // o: { paper, dots, style: image|text, size, darkness, heat, cut }
   function toPrinterBytes(rows, o) {
-    return o.style === 'text' ? toEscPosText(rows, o) : canvasToEscPos(toCanvas(rows, o), o);
+    if (o.style !== 'text') return canvasToEscPos(toCanvas(rows, o), o);
+    // Printer letters: the logo still goes on top as a picture, if one is wanted.
+    const text = toEscPosText(rows, o);
+    if (!LOGO_SIZE[o.logo] || !logoImg) return text;
+    const pic = canvasToEscPos(toCanvas([], o), Object.assign({}, o, { cut: false, noFeed: true }));
+    const out = new Uint8Array(pic.length + text.length);
+    out.set(pic, 0);
+    out.set(text, pic.length);
+    return out;
   }
 
   // ---- Bluetooth (BLE) printers, Chrome on laptop or Android over HTTPS/localhost ----
@@ -433,7 +483,7 @@
   }
 
   window.Receipt = {
-    PAPER, TEXT_PX, build, toText, toCanvas, widthTestCanvas, canvasToEscPos, toEscPosText, textChars, canvasToHtml, toPrinterBytes,
+    PAPER, TEXT_PX, LOGO_SIZE, logoReady, build, toText, toCanvas, widthTestCanvas, canvasToEscPos, toEscPosText, textChars, canvasToHtml, toPrinterBytes,
     printHtml, bleConnect, blePrint, serialPrint, fmtDate,
   };
 })();

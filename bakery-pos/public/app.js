@@ -65,13 +65,14 @@
   // ---------- state ----------
   const dev = Object.assign({
     theme: 'light', size: 'normal', printMode: 'browser', paper: '40', dots: 256,
-    printStyle: 'image', printSize: 'large', darkness: 'dark', heat: false,
+    printStyle: 'image', printSize: 'large', darkness: 'dark', heat: false, logo: 'large',
     autoPrint: false, cut: false, sound: true,
   }, LS.get('device', {}));
   // Devices set up before the print settings existed: keep their paper, print larger and darker.
   if (!dev.printSize) Object.assign(dev, { printStyle: 'image', printSize: 'large', darkness: 'dark', heat: false });
   if (!dev.dots) dev.dots = (window.Receipt.PAPER[dev.paper] || window.Receipt.PAPER['40']).dots;
   delete dev.chars;
+  if (!dev.logo) dev.logo = 'large';
   const S = {
     token: LS.get('token', null),
     deviceId: LS.get('deviceId', null) || newId(),
@@ -1230,13 +1231,14 @@
     const paper = R.PAPER[dev.paper] ? dev.paper : '40';
     return {
       paper, dots: Number(dev.dots) || R.PAPER[paper].dots, style: dev.printStyle, size: dev.printSize,
-      darkness: dev.darkness, heat: !!dev.heat, cut: !!dev.cut,
+      darkness: dev.darkness, heat: !!dev.heat, cut: !!dev.cut, logo: dev.logo,
     };
   }
   // Send a picture (canvas) or receipt rows to the printer chosen for this device.
   async function sendToPrinter({ rows, canvas }) {
     const P = printOpts();
     if (dev.printMode === 'none') { toast('Printing is off on this device. Change it in Settings.'); return; }
+    if (P.logo !== 'off') await R.logoReady();
     if (dev.printMode === 'browser') { await R.printHtml(R.canvasToHtml(canvas || R.toCanvas(rows, P), P)); return; }
     const bytes = canvas ? R.canvasToEscPos(canvas, P) : R.toPrinterBytes(rows, P);
     if (dev.printMode === 'laptop') await api('POST', '/api/print', { data: b64(bytes) }, { timeout: 60000 });
@@ -2046,6 +2048,7 @@
       printHelp,
       h('label', null, 'Paper roll width'), choice('paper', [['40', '40 mm (SK50)'], ['58', '58 mm (SK58)'], ['80', '80 mm']], () => { dev.dots = R.PAPER[dev.paper].dots; dots.value = dev.dots; saveDev(); drawPreview(); }),
       h('label', null, 'Letter size on the receipt'), choice('printSize', [['normal', 'Normal'], ['large', 'Large'], ['xlarge', 'Extra large']], drawPreview),
+      h('label', null, 'Logo at the top of the receipt'), choice('logo', [['large', 'Large'], ['small', 'Small'], ['off', 'Off']], drawPreview),
       h('label', null, 'Darkness'), choice('darkness', [['normal', 'Normal'], ['dark', 'Dark'], ['darkest', 'Darkest']], drawPreview),
       h('label', null, 'Print as'), choice('printStyle', [['image', 'Sharp picture (best)'], ['text', 'Printer letters (older printers)']], drawPreview),
       h('p', { class: 'small muted' }, 'Sharp picture draws the receipt in large bold black letters and works on most thermal printers. Use Printer letters only if the picture comes out as random symbols.'),
@@ -2074,6 +2077,7 @@
       preview.replaceChildren(cv);
     }
     drawPreview();
+    R.logoReady().then(() => { if (document.body.contains(preview)) drawPreview(); });
 
     // --- install on the laptop ---
     page.append(h('div', { class: 'card' },

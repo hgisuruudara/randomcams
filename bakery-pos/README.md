@@ -9,7 +9,7 @@ An order and receipt till for a small bakery, cafe or market stall. It runs on o
 3. Double-click `Install Till (Windows).bat`. It does three things: it sets the till server to start by itself, hidden, each time you sign in to Windows; it asks Windows to let phones on the Wi-Fi reach the till (click Yes when Windows asks); and it opens the till in the browser.
 4. In the browser, click Install app at the top of the till (Edge or Chrome). The till now has an icon on the desktop and in the Start menu and opens in its own window. You can pin it to the taskbar.
 
-The first time, you choose the shop name, your name and your PIN, and you can add a sample menu to try things out.
+The first time, you create the shop and your owner account: the shop name, your name, a username, a password and a PIN. The till then shows a recovery code once. Write it down, because it is the only way to reset a forgotten password without another owner. You can also add a sample menu to try things out.
 
 To run the till without installing it, double-click `Start Till (Windows).bat` and keep its window open while you trade. To remove the automatic start, run `scripts\Uninstall Till (Windows).bat`, then uninstall the app from the Start menu.
 
@@ -21,7 +21,25 @@ Connect the phone to the same Wi-Fi as the laptop. With no Wi-Fi at a market, tu
 
 If the phone cannot connect, check that the Wi-Fi network is set to Private on the laptop (Settings, Network and internet, the network's properties) and run the installer again so the firewall rule is added.
 
-Each person signs in with their own PIN, and their name is saved on every sale they take.
+The first time on each phone, sign in with your username (or email) and password. After that the phone shows the PIN pad, and anyone with an account can unlock it with their own PIN. Their name is saved on every sale they take.
+
+## Accounts and sign-in
+
+Each person has their own account with a username, a password and a PIN. The first person to sign up is the owner.
+
+New staff tap Create an account on the sign-in screen and type the shop's 6-digit join code, which the owner finds under Settings, People. The account then waits until the owner taps Approve on the same page. The owner can also add a person directly with a starting password. Owners can also change shop settings, manage people and devices, and make or restore backups.
+
+A device has to be signed in once with a password before the PIN pad works on it, so a PIN on its own cannot open the till on a new phone. The Devices list under Settings shows every device; Remove signs a lost phone out and stops PIN unlock there. Sessions end after 12 hours without use when unlocked with a PIN, and after 30 days when signed in with a password.
+
+After five wrong passwords the account is locked for 15 minutes, and repeated wrong PINs or passwords from one device are slowed down. Forgot password on the sign-in screen sets a new password with the recovery code. If the code is lost, an owner sets a new password for that person under Settings, People. Under Settings, My account, each person can change their name, username, email, password and PIN, or make a new recovery code. Changing the password signs the account out on every other device.
+
+Passwords, PINs and recovery codes are stored only as scrypt hashes. Passwords need at least 8 characters with a letter and a number, and PINs cannot be repeated or sequential digits such as 1111 or 1234.
+
+A till that was set up before accounts were added keeps working: devices that were already in use still unlock with a PIN. Each person then chooses a username and password under Settings, My account.
+
+## Checks before saving
+
+The laptop checks every field before anything is saved: required fields, lengths, whole-cent prices, number ranges, dates, emails, PINs and lists such as categories and allergens. It also checks that items, deals, add-ons, events and days that a request refers to exist, and refuses duplicate item names and barcodes. A sale taken online must match the menu's current prices and the stock on hand. Sales queued on a phone while offline are accepted as taken. The forms run the same checks as people type, and when the laptop refuses a value the box it names is outlined in red.
 
 ## How it works
 
@@ -39,7 +57,7 @@ Prices include tax (GST or VAT). Each item can have its own tax rate, for exampl
 - Reports: live totals for today, cash, card and mobile totals, best sellers, weekly and monthly totals, events compared with costs and profit, the tax summary per rate, and CSV or Excel export.
 - Menu: items with price, category, allergens, barcode and photo, add-ons, meal deals, saved menus (for example summer market and winter) with one-tap switching, sold-out switches and stock counts.
 - Day: event or location, cash float, costs (pitch fee, fuel, ingredients), and the end-of-day close with a cash count and the difference from the expected cash. Closing saves the leftover stock and makes a backup.
-- Settings: install button, screen mode (light, dark, high contrast for sunlight), text size, printer, shop details, people and PINs, backup and restore.
+- Settings: install button, screen mode (light, dark, high contrast for sunlight), text size, printer, shop details, my account, people and approvals, devices, backup and restore.
 
 ## Receipt printer (SK58)
 

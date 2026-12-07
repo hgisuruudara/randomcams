@@ -70,6 +70,7 @@
   const S = {
     token: LS.get('token', null),
     deviceId: LS.get('deviceId', null) || newId(),
+    deviceTrusted: LS.get('deviceTrusted', false),
     deviceName: LS.get('deviceName', null),
     data: LS.get('cache', null),
     online: false,
@@ -128,10 +129,11 @@
     let data = null;
     try { data = await res.json(); } catch (_) { /* not json */ }
     setOnline(true);
-    if (res.status === 401 && !opts.noAuthRedirect) { signOutLocal(); }
+    if (res.status === 401 && !opts.noAuthRedirect) { signOutLocal('Please sign in again.'); }
     if (!res.ok) {
       const err = new Error((data && data.error) || `Error ${res.status}`);
       err.status = res.status;
+      err.field = data && data.field;
       throw err;
     }
     return data;
@@ -311,6 +313,20 @@
       }, { onClose: () => { if (!done) resolve(null); } });
     });
   }
+  // Point at the box the laptop says is wrong (inputs carry data-field).
+  function markField(field) {
+    const scopes = [...document.querySelectorAll('.backdrop')].reverse().concat([document]);
+    for (const sc of scopes) {
+      const el = sc.querySelector(`[data-field="${CSS.escape(field)}"]`);
+      if (el) {
+        el.classList.add('invalid');
+        el.focus();
+        el.addEventListener('input', () => el.classList.remove('invalid'), { once: true });
+        el.addEventListener('change', () => el.classList.remove('invalid'), { once: true });
+        return;
+      }
+    }
+  }
   async function guard(fn, okMsg) {
     try {
       const r = await fn();
@@ -318,6 +334,7 @@
       return r;
     } catch (e) {
       toast(e.network ? 'No connection to the laptop. Try again when the link is back.' : e.message, 'bad');
+      if (e.field) markField(e.field);
       return undefined;
     }
   }
@@ -368,56 +385,233 @@
     });
   }
 
-  // ---------- first run, sign in ----------
-  const app = document.getElementById('app');
+  // ---------- forms with field checks ----------
+  // The same rules the laptop uses, so people see mistakes before sending.
+  const RULES = {
+    required: (label, max = 60) => (v) => (!v.trim() ? `${label} is required.` : v.trim().length > max ? `${label} must be ${max} characters or fewer.` : ''),
+    username: (v) => {
+      const s = v.trim().toLowerCase();
+      if (!s) return 'Username is required.';
+      if (s.length < 3 || s.length > 30) return 'Username must be 3 to 30 characters.';
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(s)) return 'Use lowercase letters, numbers, dots, dashes and underscores.';
+      return '';
+    },
+    password: (getName) => (v) => {
+      if (!v) return 'Password is required.';
+      if (v.length < 8) return 'Password must be at least 8 characters.';
+      if (v.length > 128) return 'Password must be 128 characters or fewer.';
+      if (!/[A-Za-z]/.test(v) || !/\d/.test(v)) return 'Use at least one letter and one number.';
+      const n = getName ? getName().trim().toLowerCase() : '';
+      if (n && v.toLowerCase().includes(n)) return 'The password must not contain your username.';
+      return '';
+    },
+    pin: (v) => {
+      if (!/^\d{4,8}$/.test(v)) return 'The PIN must be 4 to 8 digits.';
+      if (/^(\d)\1+$/.test(v) || '0123456789'.includes(v) || '9876543210'.includes(v)) return 'Too easy to guess. Avoid repeated or sequential digits.';
+      return '';
+    },
+    email: (v) => (v.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v.trim()) ? 'Enter an email like name@example.com.' : ''),
+    same: (other, msg) => (v) => (v !== other().value ? msg : ''),
+    joinCode: (v) => (!/^\d{6}$/.test(v.trim()) ? 'The join code is 6 digits. Ask the owner.' : ''),
+  };
 
-  function renderSetup() {
-    const f = { shop: h('input', { placeholder: 'e.g. Rose Lane Bakery' }), name: h('input', { placeholder: 'Your first name' }),
-      pin: h('input', { inputmode: 'numeric', type: 'password', placeholder: '4 to 8 digits' }), pin2: h('input', { inputmode: 'numeric', type: 'password' }),
-      sample: h('input', { type: 'checkbox', checked: true }) };
-    const err = h('div');
-    app.replaceChildren(h('div', { class: 'login' },
-      h('h1', null, 'Set up your till'),
-      h('p', { class: 'muted' }, 'This runs once. Everything is saved on this laptop.'),
-      h('label', null, 'Shop name'), f.shop,
-      h('label', null, 'Your name (shown on each sale you take)'), f.name,
-      h('label', null, 'Choose a PIN'), f.pin,
-      h('label', null, 'Type the PIN again'), f.pin2,
-      h('label', { class: 'check' }, f.sample, 'Add a sample bakery menu to try things out'),
-      err,
-      h('button', { class: 'btn primary big block', style: { marginTop: '14px' }, onclick: async () => {
-        err.replaceChildren();
-        if (f.pin.value !== f.pin2.value) { err.append(h('div', { class: 'badbox' }, 'The two PINs do not match.')); return; }
-        try {
-          await api('POST', '/api/setup', { shop_name: f.shop.value, owner_name: f.name.value, pin: f.pin.value, sample: f.sample.checked }, { noAuthRedirect: true });
-          await doLogin(f.pin.value);
-        } catch (e) { err.append(h('div', { class: 'badbox' }, e.message)); }
-      } }, 'Start'),
-    ));
+  // defs: [key, label, attrs, check, hint]
+  function makeForm(defs) {
+    const fields = {};
+    const els = defs.map(([key, label, attrs, check, hint]) => {
+      const input = attrs && attrs.type === 'checkbox' ? h('input', attrs) : h('input', Object.assign({ autocomplete: 'off' }, attrs || {}));
+      input.dataset.field = key;
+      const err = h('div', { class: 'field-error' });
+      const f = { key, input, err, check };
+      fields[key] = f;
+      input.addEventListener('input', () => { if (input.classList.contains('invalid')) setError(f, ''); });
+      input.addEventListener('blur', () => { if (check && input.value) setError(f, check(input.value)); });
+      if (input.type === 'checkbox') return h('label', { class: 'check' }, input, label);
+      return h('div', { class: 'field' }, h('label', { for: 'f-' + key }, label), Object.assign(input, { id: 'f-' + key }),
+        hint ? h('div', { class: 'small muted' }, hint) : null, err);
+    });
+    function setError(f, msg) {
+      f.err.textContent = msg || '';
+      f.input.classList.toggle('invalid', !!msg);
+      f.input.setAttribute('aria-invalid', msg ? 'true' : 'false');
+    }
+    const general = h('div');
+    return {
+      fields,
+      els,
+      general,
+      value: (k) => (fields[k].input.type === 'checkbox' ? fields[k].input.checked : fields[k].input.value),
+      validate() {
+        general.replaceChildren();
+        let first = null;
+        for (const f of Object.values(fields)) {
+          const msg = f.check ? f.check(f.input.value) : '';
+          setError(f, msg);
+          if (msg && !first) first = f;
+        }
+        if (first) first.input.focus();
+        return !first;
+      },
+      // Show an error from the laptop next to the field it names.
+      showError(e) {
+        const f = e.field && fields[e.field];
+        if (f) { setError(f, e.message); f.input.focus(); return; }
+        general.replaceChildren(h('div', { class: 'badbox' }, e.network ? 'Cannot reach the laptop. Check the Wi-Fi.' : e.message));
+      },
+    };
   }
 
-  async function doLogin(pin) {
-    const r = await api('POST', '/api/login', { pin, device_id: S.deviceId, device_name: S.deviceName }, { noAuthRedirect: true });
+  // Show the recovery code once and make sure it was written down.
+  function showRecoveryCode(code) {
+    return new Promise((resolve) => {
+      modal((box, close) => {
+        const ok = h('input', { type: 'checkbox' });
+        const btn = h('button', { class: 'btn primary big block', disabled: true, onclick: () => { close(); resolve(); } }, 'Continue');
+        ok.addEventListener('change', () => { btn.disabled = !ok.checked; });
+        box.append(h('h2', null, 'Your recovery code'),
+          h('p', null, 'If you forget your password, this code lets you set a new one. Write it down and keep it somewhere safe. It is shown only now.'),
+          h('div', { class: 'recovery-code' }, code),
+          h('label', { class: 'check' }, ok, 'I have written down my recovery code'),
+          btn);
+      }, { locked: true });
+    });
+  }
+
+  // ---------- first run, sign up, sign in ----------
+  const app = document.getElementById('app');
+  const shopTitle = () => (S.data && S.data.settings && S.data.settings.shop_name) || S.shopName || 'Bakery till';
+  const linkBtn = (text, onclick) => h('button', { type: 'button', class: 'btn link', onclick }, text);
+
+  function deviceBody() { return { device_id: S.deviceId, device_name: S.deviceName }; }
+
+  async function finishSignIn(r) {
     S.token = r.token;
     LS.set('token', r.token);
+    S.deviceTrusted = true;
+    LS.set('deviceTrusted', true);
     await loadBoot();
     connectStream();
     renderApp();
     flushOutbox();
   }
 
+  // first = true creates the shop and its owner account.
+  function renderSignup(first) {
+    const F = makeForm([
+      ...(first ? [['shop_name', 'Shop name', { placeholder: 'e.g. Rose Lane Bakery', maxlength: 60 }, RULES.required('Shop name', 60)]] : [
+        ['join_code', 'Join code', { inputmode: 'numeric', maxlength: 6, placeholder: '6 digits' }, RULES.joinCode, 'The owner finds it in Settings, under People.']]),
+      ['name', 'Your name (printed on each sale you take)', { placeholder: 'e.g. Sam', maxlength: 30, autocomplete: 'given-name' }, RULES.required('Your name', 30)],
+      ['username', 'Username', { placeholder: 'e.g. sam', maxlength: 30, autocapitalize: 'none', autocomplete: 'username' }, RULES.username, 'Lowercase letters and numbers. You sign in with this.'],
+      ['email', 'Email (optional)', { type: 'email', maxlength: 120, autocomplete: 'email' }, RULES.email, 'You can also sign in with your email.'],
+      ['password', 'Password', { type: 'password', maxlength: 128, autocomplete: 'new-password' }, RULES.password(() => F.fields.username.input.value), 'At least 8 characters, with a letter and a number.'],
+      ['password_confirm', 'Type the password again', { type: 'password', maxlength: 128, autocomplete: 'new-password' }, RULES.same(() => F.fields.password.input, 'The two passwords do not match.')],
+      ['pin', 'Quick PIN', { type: 'password', inputmode: 'numeric', maxlength: 8, autocomplete: 'off' }, RULES.pin, '4 to 8 digits. Unlocks the till on devices you have signed in on.'],
+      ...(first ? [['sample', 'Add a sample bakery menu to try things out', { type: 'checkbox', checked: true }]] : []),
+    ]);
+    const btn = h('button', { type: 'button', class: 'btn primary big block', style: { marginTop: '14px' } }, first ? 'Create shop and account' : 'Ask to join');
+    btn.onclick = async () => {
+      if (!F.validate()) return;
+      btn.disabled = true;
+      try {
+        const body = Object.assign({
+          name: F.value('name'), username: F.value('username').trim().toLowerCase(), email: F.value('email'),
+          password: F.value('password'), password_confirm: F.value('password_confirm'), pin: F.value('pin'),
+        }, deviceBody());
+        if (first) Object.assign(body, { shop_name: F.value('shop_name'), sample: F.value('sample') });
+        else body.join_code = F.value('join_code').trim();
+        const r = await api('POST', '/api/signup', body, { noAuthRedirect: true });
+        await showRecoveryCode(r.recovery_code);
+        if (r.pending) renderPasswordLogin({ info: 'Thanks. The owner needs to approve your account. Then sign in here.', username: body.username });
+        else await finishSignIn(r);
+      } catch (e) { F.showError(e); } finally { btn.disabled = false; }
+    };
+    app.replaceChildren(h('form', { class: 'login', onsubmit: (e) => { e.preventDefault(); btn.click(); } },
+      h('h1', null, first ? 'Set up your till' : 'Create your account'),
+      h('p', { class: 'muted' }, first ? 'You will be the owner. Everything is saved on this laptop.' : `Join ${shopTitle()}. The owner approves new accounts.`),
+      ...F.els, F.general, btn,
+      first ? null : h('div', { class: 'row center', style: { marginTop: '12px' } }, linkBtn('I already have an account', () => renderPasswordLogin()))));
+    (first ? F.fields.shop_name : F.fields.join_code).input.focus();
+  }
+
+  function renderPasswordLogin(opts = {}) {
+    const F = makeForm([
+      ['username', 'Username or email', { maxlength: 120, autocapitalize: 'none', autocomplete: 'username', value: opts.username || LS.get('lastUser', '') }, RULES.required('Username', 120)],
+      ['password', 'Password', { type: 'password', maxlength: 128, autocomplete: 'current-password' }, (v) => (v ? '' : 'Password is required.')],
+      ['device_name', 'Name of this device', { maxlength: 40, value: S.deviceName }, RULES.required('Device name', 40)],
+    ]);
+    const btn = h('button', { type: 'button', class: 'btn primary big block', style: { marginTop: '14px' } }, 'Sign in');
+    btn.onclick = async () => {
+      if (!F.validate()) return;
+      btn.disabled = true;
+      S.deviceName = F.value('device_name').trim();
+      LS.set('deviceName', S.deviceName);
+      try {
+        const user = F.value('username').trim().toLowerCase();
+        const r = await api('POST', '/api/login', Object.assign({ username: user, password: F.value('password') }, deviceBody()), { noAuthRedirect: true });
+        LS.set('lastUser', user);
+        await finishSignIn(r);
+      } catch (e) {
+        F.fields.password.input.value = '';
+        F.showError(e);
+      } finally { btn.disabled = false; }
+    };
+    app.replaceChildren(h('form', { class: 'login', onsubmit: (e) => { e.preventDefault(); btn.click(); } },
+      h('h1', { style: { textAlign: 'center' } }, shopTitle()),
+      h('p', { class: 'muted', style: { textAlign: 'center' } }, 'Sign in to this device'),
+      opts.info ? h('div', { class: 'goodbox' }, opts.info) : null,
+      opts.message ? h('div', { class: 'badbox' }, opts.message) : null,
+      ...F.els, F.general, btn,
+      h('div', { class: 'row center wrap', style: { marginTop: '12px' } },
+        linkBtn('Forgot password?', () => renderForgot(F.value('username'))),
+        linkBtn('Create an account', () => renderSignup(false)),
+        S.deviceTrusted ? linkBtn('Use my PIN', () => renderLogin()) : null)));
+    (F.value('username') ? F.fields.password : F.fields.username).input.focus();
+  }
+
+  function renderForgot(username) {
+    const F = makeForm([
+      ['username', 'Username', { maxlength: 30, autocapitalize: 'none', autocomplete: 'username', value: username && !username.includes('@') ? username : '' }, RULES.username],
+      ['recovery_code', 'Recovery code', { maxlength: 20, autocapitalize: 'characters', placeholder: 'XXXX-XXXX-XXXX' }, (v) => (v.replace(/[^A-Za-z0-9]/g, '').length !== 12 ? 'The recovery code has 12 letters and numbers.' : '')],
+      ['new_password', 'New password', { type: 'password', maxlength: 128, autocomplete: 'new-password' }, RULES.password(() => F.fields.username.input.value)],
+      ['password_confirm', 'Type the new password again', { type: 'password', maxlength: 128, autocomplete: 'new-password' }, RULES.same(() => F.fields.new_password.input, 'The two passwords do not match.')],
+    ]);
+    const btn = h('button', { type: 'button', class: 'btn primary big block', style: { marginTop: '14px' } }, 'Set new password');
+    btn.onclick = async () => {
+      if (!F.validate()) return;
+      btn.disabled = true;
+      try {
+        const user = F.value('username').trim().toLowerCase();
+        const r = await api('POST', '/api/forgot', { username: user, recovery_code: F.value('recovery_code'), new_password: F.value('new_password') }, { noAuthRedirect: true });
+        await showRecoveryCode(r.recovery_code);
+        renderPasswordLogin({ info: 'Password changed. Sign in with the new password.', username: user });
+      } catch (e) { F.showError(e); } finally { btn.disabled = false; }
+    };
+    app.replaceChildren(h('form', { class: 'login', onsubmit: (e) => { e.preventDefault(); btn.click(); } },
+      h('h1', null, 'Forgot password'),
+      h('p', { class: 'muted' }, 'Use the recovery code you wrote down when you signed up. No code? Ask the owner to set a new password for you in Settings, under People.'),
+      ...F.els, F.general, btn,
+      h('div', { class: 'row center', style: { marginTop: '12px' } }, linkBtn('Back to sign in', () => renderPasswordLogin()))));
+    F.fields.username.input.focus();
+  }
+
+  // Quick PIN unlock. Only offered on devices someone signed in on with a password.
   function renderLogin(message) {
+    if (!S.deviceTrusted) { renderPasswordLogin({ message }); return; }
     let pin = '';
     const dots = h('div', { class: 'pindots' });
     const msg = h('div', { style: { minHeight: '48px' } }, message ? h('div', { class: 'badbox' }, message) : null);
-    const devName = h('input', { value: S.deviceName });
-    devName.addEventListener('change', () => { S.deviceName = devName.value.trim() || S.deviceName; LS.set('deviceName', S.deviceName); });
     const draw = () => dots.replaceChildren(...Array.from({ length: Math.max(4, pin.length) }, (_, i) => h('span', { class: i < pin.length ? 'f' : '' })));
     const submit = async () => {
-      if (pin.length < 4) return;
+      if (pin.length < 4) { msg.replaceChildren(h('div', { class: 'badbox' }, 'The PIN has at least 4 digits.')); return; }
       const p = pin;
       pin = ''; draw();
-      try { await doLogin(p); } catch (e) { msg.replaceChildren(h('div', { class: 'badbox' }, e.network ? 'Cannot reach the laptop. Check the Wi-Fi.' : e.message)); }
+      try {
+        const r = await api('POST', '/api/login/pin', Object.assign({ pin: p }, deviceBody()), { noAuthRedirect: true });
+        await finishSignIn(r);
+      } catch (e) {
+        if (e.field === 'device') { S.deviceTrusted = false; LS.set('deviceTrusted', false); renderPasswordLogin({ message: e.message }); return; }
+        msg.replaceChildren(h('div', { class: 'badbox' }, e.network ? 'Cannot reach the laptop. Check the Wi-Fi.' : e.message));
+      }
     };
     const key = (k) => h('button', { class: 'btn', onclick: () => {
       if (k === 'del') pin = pin.slice(0, -1);
@@ -427,12 +621,13 @@
     } }, k === 'del' ? 'Del' : k === 'ok' ? 'OK' : k);
     draw();
     app.replaceChildren(h('div', { class: 'login' },
-      h('h1', { style: { textAlign: 'center' } }, (S.data && S.data.settings && S.data.settings.shop_name) || 'Bakery till'),
+      h('h1', { style: { textAlign: 'center' } }, shopTitle()),
       h('p', { class: 'muted', style: { textAlign: 'center' } }, 'Enter your PIN'),
       dots, msg,
       h('div', { class: 'pinpad' }, ...['1', '2', '3', '4', '5', '6', '7', '8', '9', 'del', '0', 'ok'].map(key)),
-      h('label', { style: { marginTop: '24px' } }, 'Name of this device'), devName,
-    ));
+      h('div', { class: 'row center wrap', style: { marginTop: '18px' } },
+        linkBtn('Sign in with username and password', () => renderPasswordLogin()),
+        linkBtn('Create an account', () => renderSignup(false)))));
     const onKey = (e) => {
       if (!document.body.contains(dots)) { document.removeEventListener('keydown', onKey); return; }
       if (/^\d$/.test(e.key) && pin.length < 8) { pin += e.key; draw(); }
@@ -442,11 +637,11 @@
     document.addEventListener('keydown', onKey);
   }
 
-  function signOutLocal() {
+  function signOutLocal(message) {
     S.token = null;
     LS.del('token');
     if (S.es) { S.es.close(); S.es = null; }
-    renderLogin();
+    renderLogin(typeof message === 'string' ? message : undefined);
   }
 
   // ---------- app shell ----------
@@ -1368,12 +1563,12 @@
   function editEvent(ev) {
     ev = ev || {};
     modal((box, close) => {
-      const name = h('input', { value: ev.name || '', placeholder: 'e.g. Saturday farmers market' });
-      const loc = h('input', { value: ev.location || '', placeholder: 'Place' });
-      const notes = h('textarea', { value: ev.notes || '' });
+      const name = h('input', { value: ev.name || '', placeholder: 'e.g. Saturday farmers market', 'data-field': 'name', maxlength: 60 });
+      const loc = h('input', { value: ev.location || '', placeholder: 'Place', 'data-field': 'location', maxlength: 80 });
+      const notes = h('textarea', { value: ev.notes || '', 'data-field': 'notes', maxlength: 300 });
       box.append(head(ev.id ? 'Edit event' : 'New event or location', close),
         h('label', null, 'Name'), name, h('label', null, 'Location'), loc, h('label', null, 'Notes'), notes,
-        h('button', { class: 'btn primary big block', style: { marginTop: '12px' }, onclick: async () => {
+        h('button', { type: 'button', class: 'btn primary big block', style: { marginTop: '12px' }, onclick: async () => {
           const r = await guard(() => api('POST', '/api/events' + (ev.id ? '/' + ev.id : ''), { name: name.value, location: loc.value, notes: notes.value }), 'Saved');
           if (r) { close(); await loadBoot(); show('day'); }
         } }, 'Save'));
@@ -1402,7 +1597,7 @@
       const open = r && !r.day.closed_at ? r : null;
       if (!open) {
         const ev = eventSelect(S.data.settings.last_event_id ? Number(S.data.settings.last_event_id) : null);
-        const float = h('input', { inputmode: 'decimal', placeholder: '0.00' });
+        const float = h('input', { inputmode: 'decimal', placeholder: '0.00', 'data-field': 'opening_float' });
         page.append(h('div', { class: 'card' },
           h('h2', null, 'Start a selling day'),
           h('p', { class: 'muted' }, 'Order numbers start again from 1. If you skip this, the day opens by itself with the first sale.'),
@@ -1417,14 +1612,14 @@
       } else {
         const d = open.day;
         const ev = eventSelect(d.event_id);
-        const float = h('input', { inputmode: 'decimal', value: moneyInput(d.opening_float) });
+        const float = h('input', { inputmode: 'decimal', value: moneyInput(d.opening_float), 'data-field': 'opening_float' });
         const saveDay = () => guard(() => api('POST', '/api/day/update', { event_id: ev.value || null, opening_float: C.parseMoney(float.value) || 0 }), 'Saved');
         ev.addEventListener('change', saveDay);
         float.addEventListener('change', saveDay);
-        const costDesc = h('input', { placeholder: 'e.g. Pitch fee' });
-        const costAmt = h('input', { inputmode: 'decimal', placeholder: '0.00' });
-        const counted = h('input', { inputmode: 'decimal', placeholder: '0.00' });
-        const note = h('input', { placeholder: 'Note (optional)' });
+        const costDesc = h('input', { placeholder: 'e.g. Pitch fee', 'data-field': 'description', maxlength: 80 });
+        const costAmt = h('input', { inputmode: 'decimal', placeholder: '0.00', 'data-field': 'amount' });
+        const counted = h('input', { inputmode: 'decimal', placeholder: '0.00', 'data-field': 'counted_cash' });
+        const note = h('input', { placeholder: 'Note (optional)', 'data-field': 'note', maxlength: 300 });
         const diffEl = h('div');
         const showDiff = () => {
           const c = C.parseMoney(counted.value);
@@ -1573,7 +1768,7 @@
           h('tr', null, h('th', null, 'Track'), h('th', null, 'Item'), h('th', null, 'Count now'), h('th', null, 'Warn at'), h('th', { class: 'r' }, 'Sold since count')),
           rows.map((r) => h('tr', null, h('td', null, r.track), h('td', null, r.i.name), h('td', null, r.stock), h('td', null, r.low),
             h('td', { class: 'r' }, r.i.track_stock ? Math.max(0, r.i.start_stock - r.i.stock) : ''))))),
-        h('button', { class: 'btn primary big block', style: { marginTop: '12px' }, onclick: async () => {
+        h('button', { type: 'button', class: 'btn primary big block', style: { marginTop: '12px' }, onclick: async () => {
           const items = rows.map((r) => ({ id: r.i.id, track_stock: r.track.checked, stock: Number(r.stock.value) || 0, low_stock: Number(r.low.value) || 0 }));
           if (await guard(() => api('POST', '/api/stock', { items }), 'Stock counts saved')) { await loadBoot(); show('menu'); }
         } }, 'Save stock counts'),
@@ -1602,12 +1797,12 @@
   function editItem(item) {
     const it = item || { name: '', price: 0, category: categories()[0] || 'food', barcode: '', allergens: [], tax_rate: null, track_stock: false, stock: 0, low_stock: 5, sold_out: false };
     modal((box, close) => {
-      const name = h('input', { value: it.name, placeholder: 'e.g. Cheese scone' });
-      const price = h('input', { inputmode: 'decimal', value: item ? moneyInput(it.price) : '', placeholder: '0.00' });
+      const name = h('input', { value: it.name, placeholder: 'e.g. Cheese scone', 'data-field': 'name', maxlength: 60 });
+      const price = h('input', { inputmode: 'decimal', value: item ? moneyInput(it.price) : '', placeholder: '0.00', 'data-field': 'price' });
       const cats = [...new Set([...categories(), it.category])];
-      const cat = h('select', null, cats.map((c) => h('option', { value: c, selected: c === it.category }, c)));
-      const code = h('input', { value: it.barcode || '', placeholder: 'Scan or type (optional)' });
-      const rate = h('input', { inputmode: 'decimal', value: it.tax_rate == null ? '' : it.tax_rate, placeholder: `Default ${defaultRate()}%` });
+      const cat = h('select', { 'data-field': 'category' }, cats.map((c) => h('option', { value: c, selected: c === it.category }, c)));
+      const code = h('input', { value: it.barcode || '', placeholder: 'Scan or type (optional)', 'data-field': 'barcode', maxlength: 40 });
+      const rate = h('input', { inputmode: 'decimal', value: it.tax_rate == null ? '' : it.tax_rate, placeholder: `Default ${defaultRate()}%`, 'data-field': 'tax_rate' });
       let allergens = it.allergens.slice();
       const algBox = h('div', { class: 'chipset' });
       const drawAlg = () => algBox.replaceChildren(...allergenList().map((a) => h('button', { class: 'btn small' + (allergens.includes(a) ? ' on' : ''), onclick: () => {
@@ -1615,10 +1810,10 @@
       } }, a)));
       drawAlg();
       const track = h('input', { type: 'checkbox', checked: it.track_stock });
-      const stock = h('input', { type: 'number', inputmode: 'numeric', value: it.stock });
-      const low = h('input', { type: 'number', inputmode: 'numeric', value: it.low_stock });
+      const stock = h('input', { type: 'number', inputmode: 'numeric', value: it.stock, 'data-field': 'stock' });
+      const low = h('input', { type: 'number', inputmode: 'numeric', value: it.low_stock, 'data-field': 'low_stock' });
       const soldOut = h('input', { type: 'checkbox', checked: it.sold_out });
-      const photoIn = h('input', { type: 'file', accept: 'image/*' });
+      const photoIn = h('input', { type: 'file', accept: 'image/*', 'data-field': 'photo' });
       let photoData;
       const prev = h('div', { class: 'thumb', style: { width: '72px', height: '72px', borderRadius: '10px', backgroundSize: 'cover', backgroundPosition: 'center', background: 'var(--panel2)' } });
       if (item && item.has_photo) prev.style.backgroundImage = `url(/api/photo/${item.id}?v=${item.photo_v})`;
@@ -1660,8 +1855,8 @@
   function editAddon(a) {
     a = a || { name: '', price: 0, categories: [], active: true };
     modal((box, close) => {
-      const name = h('input', { value: a.name, placeholder: 'e.g. Extra cheese' });
-      const price = h('input', { inputmode: 'decimal', value: a.id ? moneyInput(a.price) : '', placeholder: '0.00' });
+      const name = h('input', { value: a.name, placeholder: 'e.g. Extra cheese', 'data-field': 'name', maxlength: 40 });
+      const price = h('input', { inputmode: 'decimal', value: a.id ? moneyInput(a.price) : '', placeholder: '0.00', 'data-field': 'price' });
       let cats = a.categories.slice();
       const catBox = h('div', { class: 'chipset' });
       const draw = () => catBox.replaceChildren(...[...categories(), 'deal'].map((c) => h('button', { class: 'btn small' + (cats.includes(c) ? ' on' : ''), onclick: () => {
@@ -1694,9 +1889,9 @@
   function editDeal(x) {
     x = x || { name: '', price: 0, item_ids: [], tax_rate: null };
     modal((box, close) => {
-      const name = h('input', { value: x.name, placeholder: 'e.g. Coffee and croissant' });
-      const price = h('input', { inputmode: 'decimal', value: x.id ? moneyInput(x.price) : '', placeholder: '0.00' });
-      const rate = h('input', { inputmode: 'decimal', value: x.tax_rate == null ? '' : x.tax_rate, placeholder: `Default ${defaultRate()}%` });
+      const name = h('input', { value: x.name, placeholder: 'e.g. Coffee and croissant', 'data-field': 'name', maxlength: 60 });
+      const price = h('input', { inputmode: 'decimal', value: x.id ? moneyInput(x.price) : '', placeholder: '0.00', 'data-field': 'price' });
+      const rate = h('input', { inputmode: 'decimal', value: x.tax_rate == null ? '' : x.tax_rate, placeholder: `Default ${defaultRate()}%`, 'data-field': 'tax_rate' });
       const pick = itemPicker(x.item_ids);
       box.append(head(x.id ? 'Edit meal deal' : 'New meal deal', close), h('label', null, 'Name'), name,
         h('div', { class: 'grid2' }, h('div', null, h('label', null, 'Deal price'), price), h('div', null, h('label', null, `${settings().tax_name || 'Tax'} rate %`), rate)),
@@ -1714,7 +1909,7 @@
   function editMenu(m) {
     m = m || { name: '', item_ids: S.data.items.filter((i) => i.active).map((i) => i.id), deal_ids: [] };
     modal((box, close) => {
-      const name = h('input', { value: m.name, placeholder: 'e.g. Summer market' });
+      const name = h('input', { value: m.name, placeholder: 'e.g. Summer market', 'data-field': 'name', maxlength: 60 });
       const items = itemPicker(m.item_ids);
       let deals = m.deal_ids.slice();
       const dealBox = h('div', { class: 'chipset' });
@@ -1819,9 +2014,9 @@
     if (isOwner()) {
       // --- shop & receipt ---
       const f = {};
-      const field = (k, label, attrs) => { f[k] = h('input', Object.assign({ value: st[k] || '' }, attrs || {})); return h('div', null, h('label', null, label), f[k]); };
-      const catsIn = h('input', { value: categories().join(', ') });
-      const algIn = h('textarea', { value: allergenList().join(', ') });
+      const field = (k, label, attrs) => { f[k] = h('input', Object.assign({ value: st[k] || '', 'data-field': k }, attrs || {})); return h('div', null, h('label', null, label), f[k]); };
+      const catsIn = h('input', { value: categories().join(', '), 'data-field': 'categories' });
+      const algIn = h('textarea', { value: allergenList().join(', '), 'data-field': 'allergens' });
       page.append(h('div', { class: 'card' },
         h('h2', null, 'Shop and receipt'),
         field('shop_name', 'Shop name'),
@@ -1843,7 +2038,7 @@
         } }, 'Save shop details')));
 
       // --- laptop printer ---
-      const target = h('input', { value: st.printer_target || '', placeholder: 'e.g. COM5' });
+      const target = h('input', { value: st.printer_target || '', placeholder: 'e.g. COM5', 'data-field': 'printer_target' });
       page.append(h('div', { class: 'card' },
         h('h2', null, 'Printer on the laptop'),
         h('p', { class: 'muted' }, 'Used when a device prints "Through the laptop". The app sends raw receipt data (ESC/POS) to this printer.'),
@@ -1861,24 +2056,67 @@
           } }, 'Save'),
           h('button', { class: 'btn', onclick: () => guard(() => api('POST', '/api/print', { data: b64(R.toEscPos(R.build(sample, settings(), { chars: Number(dev.chars) || 32 }), Number(dev.chars) || 32, { cut: dev.cut })) }, { timeout: 25000 }), 'Sent to printer') }, 'Test print'))));
 
-      // --- staff ---
+      // --- people, join code, devices ---
       const staffBox = h('div', null, h('p', { class: 'muted' }, 'Loading...'));
       const loadStaff = async () => {
         const list = await guard(() => api('GET', '/api/staff'));
         if (!list) return;
-        staffBox.replaceChildren(h('div', { class: 'list' }, list.map((p) => h('div', { class: 'li click', onclick: () => editStaff(p, loadStaff) },
-          h('div', { class: 'grow' }, h('div', { style: { fontWeight: 600 } }, p.name), h('div', { class: 'small muted' }, p.role + (p.active ? '' : ' · switched off'))),
-          h('span', { class: 'small muted' }, 'Edit')))));
+        const pending = list.filter((p) => p.pending);
+        const people = list.filter((p) => !p.pending);
+        staffBox.replaceChildren(
+          pending.length ? h('div', { class: 'warnbox' }, h('h3', null, `Waiting for approval (${pending.length})`),
+            h('div', { class: 'list' }, pending.map((p) => h('div', { class: 'li' },
+              h('div', { class: 'grow' }, h('div', { style: { fontWeight: 600 } }, p.name), h('div', { class: 'small muted' }, `@${p.username}${p.email ? ' · ' + p.email : ''} · asked ${new Date(p.created_at).toLocaleString()}`)),
+              h('button', { class: 'btn small danger', onclick: async () => {
+                if (!(await confirmBox(`Turn down ${p.name}?`, { ok: 'Turn down' }))) return;
+                if (await guard(() => api('DELETE', '/api/staff/' + p.id), 'Turned down')) loadStaff();
+              } }, 'Turn down'),
+              h('button', { class: 'btn small primary', onclick: async () => {
+                if (await guard(() => api('PUT', '/api/staff/' + p.id, { approve: true, active: true }), `${p.name} can now sign in`)) loadStaff();
+              } }, 'Approve'))))) : null,
+          h('div', { class: 'list' }, people.map((p) => h('div', { class: 'li click', onclick: () => editStaff(p, loadStaff) },
+            h('div', { class: 'grow' }, h('div', { style: { fontWeight: 600 } }, p.name),
+              h('div', { class: 'small muted' }, [p.username ? '@' + p.username : 'no username yet', p.role, p.active ? null : 'switched off',
+                p.last_login ? 'last in ' + new Date(p.last_login).toLocaleDateString() : null].filter(Boolean).join(' · '))),
+            h('span', { class: 'small muted' }, 'Edit')))));
       };
+      const joinEl = h('span', { class: 'joincode' }, st.join_code || '------');
       page.append(h('div', { class: 'card' },
-        h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'People and PINs'), h('button', { class: 'btn primary', onclick: () => editStaff(null, loadStaff) }, 'Add person')),
-        h('p', { class: 'muted small' }, 'Each person has their own PIN. Their name goes on every sale they take. Owners can also change settings and restore backups.'),
+        h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'People'), h('button', { class: 'btn primary', onclick: () => editStaff(null, loadStaff) }, 'Add person')),
+        h('p', { class: 'muted small' }, 'Each person has their own account and PIN. Their name goes on every sale they take. Owners can also change settings and restore backups.'),
+        h('div', { class: 'row', style: { margin: '8px 0 14px' } },
+          h('div', { class: 'grow' }, h('div', { class: 'small muted' }, 'Join code for new staff'), joinEl,
+            h('div', { class: 'small muted' }, 'New staff tap "Create an account" on the sign-in screen and type this code. You then approve them here.')),
+          h('button', { class: 'btn', onclick: async () => {
+            if (!(await confirmBox('Make a new join code?', { ok: 'New code', danger: false, detail: 'The old code stops working. People already signed up are not affected.' }))) return;
+            const r = await guard(() => api('POST', '/api/join-code'), 'New join code made');
+            if (r) { joinEl.textContent = r.join_code; S.data.settings.join_code = r.join_code; }
+          } }, 'New code')),
         staffBox));
       loadStaff();
 
+      const devBox = h('div', null, h('p', { class: 'muted' }, 'Loading...'));
+      const loadDevices = async () => {
+        const list = await guard(() => api('GET', '/api/devices'));
+        if (!list) return;
+        devBox.replaceChildren(h('div', { class: 'list' }, list.map((d) => h('div', { class: 'li' },
+          h('div', { class: 'grow' }, h('div', { style: { fontWeight: 600 } }, `${d.name} · Register #${d.reg_no}${d.this_device ? ' (this one)' : ''}`),
+            h('div', { class: 'small muted' }, [d.trusted ? 'can unlock with a PIN' : 'needs a password to sign in', d.trusted_by ? 'set up by @' + d.trusted_by : null,
+              d.last_seen ? 'last used ' + new Date(d.last_seen).toLocaleString() : null].filter(Boolean).join(' · '))),
+          d.trusted && !d.this_device ? h('button', { class: 'btn small danger', onclick: async () => {
+            if (!(await confirmBox(`Sign out ${d.name} and stop PIN unlock there?`, { ok: 'Remove', detail: 'Use this for a lost or replaced phone. Someone must sign in there again with a password.' }))) return;
+            if (await guard(() => api('POST', `/api/devices/${d.id}/untrust`, {}), 'Device removed')) loadDevices();
+          } }, 'Remove') : null))));
+      };
+      page.append(h('div', { class: 'card' },
+        h('h2', null, 'Devices'),
+        h('p', { class: 'muted small' }, 'A device can unlock with a PIN after someone signs in on it with a username and password.'),
+        devBox));
+      loadDevices();
+
       // --- backup ---
-      const bdir = h('input', { value: st.backup_dir || '', placeholder: 'e.g. E:\\TillBackup' });
-      const btime = h('input', { type: 'time', value: st.backup_time || '23:30', style: { maxWidth: '160px' } });
+      const bdir = h('input', { value: st.backup_dir || '', placeholder: 'e.g. E:\\TillBackup', 'data-field': 'backup_dir' });
+      const btime = h('input', { type: 'time', value: st.backup_time || '23:30', 'data-field': 'backup_time', style: { maxWidth: '160px' } });
       const bInfo = h('div');
       const bList = h('div');
       const loadBackups = async () => {
@@ -1913,31 +2151,143 @@
       loadBackups();
     }
 
+    // --- my account ---
+    const acct = h('div', null, h('p', { class: 'muted' }, 'Loading...'));
+    const loadAccount = async () => {
+      const a = await guard(() => api('GET', '/api/account'));
+      if (!a) return;
+      acct.replaceChildren(
+        !a.has_password ? h('div', { class: 'warnbox' }, 'Choose a username and password for your account. You need them to sign in on a new phone or laptop.') : null,
+        h('p', null, `${a.name} · ${a.username ? '@' + a.username : 'no username yet'}${a.email ? ' · ' + a.email : ''} · ${a.role}`),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn', onclick: () => accountDetails(a, loadAccount) }, 'Change name, username or email'),
+          h('button', { class: 'btn', onclick: () => changePassword(a, loadAccount) }, a.has_password ? 'Change password' : 'Set a password'),
+          h('button', { class: 'btn', onclick: () => changePin(a) }, 'Change PIN'),
+          a.has_password ? h('button', { class: 'btn', onclick: () => newRecovery() }, 'New recovery code') : null));
+    };
     page.append(h('div', { class: 'card' },
-      h('h2', null, 'Signed in as ' + S.data.me.name),
+      h('h2', null, 'My account'),
       h('p', { class: 'small muted' }, `Register #${(S.data.device || {}).reg_no || '?'} · ${S.online ? 'connected to the laptop' : 'offline'}`),
-      h('button', { class: 'btn', onclick: switchUser }, 'Lock and switch person')));
+      acct,
+      h('div', { class: 'row', style: { marginTop: '10px' } },
+        h('button', { class: 'btn', onclick: switchUser }, 'Lock and switch person'),
+        h('button', { class: 'btn danger', onclick: signOutDevice }, 'Sign out of this device'))));
+    loadAccount();
   }
   async function doRestore(fn) {
     if (!(await confirmBox('Restore this backup?', { ok: 'Restore', detail: 'All current data is replaced. A safety backup of the current data is made first.' }))) return;
     const r = await guard(fn);
     if (r) { toast('Restored. Reloading...', 'good'); setTimeout(() => location.reload(), 1200); }
   }
-  function editStaff(p, done) {
-    p = p || { name: '', role: 'staff', active: true };
+  // A small modal form with field checks. onSave gets the form and returns true to close.
+  function formModal(title, defs, saveLabel, onSave, intro) {
     modal((box, close) => {
-      const name = h('input', { value: p.name });
-      const pin = h('input', { inputmode: 'numeric', type: 'password', placeholder: p.id ? 'Leave empty to keep the PIN' : '4 to 8 digits' });
-      const role = h('select', null, h('option', { value: 'staff', selected: p.role === 'staff' }, 'Staff'), h('option', { value: 'owner', selected: p.role === 'owner' }, 'Owner'));
+      const F = makeForm(defs);
+      const btn = h('button', { type: 'button', class: 'btn primary big block', style: { marginTop: '12px' } }, saveLabel);
+      btn.onclick = async () => {
+        if (!F.validate()) return;
+        btn.disabled = true;
+        try { if (await onSave(F)) close(); } catch (e) { F.showError(e); } finally { btn.disabled = false; }
+      };
+      box.append(head(title, close), intro ? h('p', { class: 'muted small' }, intro) : null,
+        h('form', { onsubmit: (e) => { e.preventDefault(); btn.click(); } }, ...F.els, F.general, btn));
+      const firstInput = Object.values(F.fields)[0];
+      if (firstInput) setTimeout(() => firstInput.input.focus(), 50);
+    });
+  }
+  const currentPw = (a) => (a.has_password ? [['current_password', 'Your current password', { type: 'password', maxlength: 128, autocomplete: 'current-password' }, (v) => (v ? '' : 'Enter your current password.')]] : []);
+
+  function accountDetails(a, done) {
+    formModal('My details', [
+      ['name', 'Name (printed on sales)', { value: a.name, maxlength: 30 }, RULES.required('Name', 30)],
+      ['username', 'Username', { value: a.username || '', maxlength: 30, autocapitalize: 'none' }, RULES.username],
+      ['email', 'Email (optional)', { type: 'email', value: a.email || '', maxlength: 120 }, RULES.email],
+      ...currentPw(a),
+    ], 'Save', async (F) => {
+      await api('PUT', '/api/account', { name: F.value('name'), username: F.value('username').trim().toLowerCase(), email: F.value('email'),
+        current_password: a.has_password ? F.value('current_password') : undefined });
+      toast('Saved', 'good');
+      await loadBoot();
+      renderApp();
+      return true;
+    });
+  }
+  function changePassword(a, done) {
+    if (!a.username) { toast('Choose a username first.', 'bad'); accountDetails(a, done); return; }
+    formModal(a.has_password ? 'Change password' : 'Set a password', [
+      ...currentPw(a),
+      ['new_password', 'New password', { type: 'password', maxlength: 128, autocomplete: 'new-password' }, RULES.password(() => a.username), 'At least 8 characters, with a letter and a number.'],
+      ['password_confirm', 'Type it again', { type: 'password', maxlength: 128, autocomplete: 'new-password' }, (v) => (v !== document.getElementById('f-new_password').value ? 'The two passwords do not match.' : '')],
+    ], 'Save password', async (F) => {
+      const r = await api('POST', '/api/account/password', { current_password: a.has_password ? F.value('current_password') : undefined, new_password: F.value('new_password') });
+      toast('Password changed. Other devices were signed out.', 'good');
+      if (r.recovery_code) await showRecoveryCode(r.recovery_code);
+      done();
+      return true;
+    });
+  }
+  function changePin(a) {
+    formModal('Change PIN', [
+      ...currentPw(a),
+      ['pin', 'New PIN', { type: 'password', inputmode: 'numeric', maxlength: 8 }, RULES.pin, '4 to 8 digits.'],
+      ['pin2', 'Type it again', { type: 'password', inputmode: 'numeric', maxlength: 8 }, (v) => (v !== document.getElementById('f-pin').value ? 'The two PINs do not match.' : '')],
+    ], 'Save PIN', async (F) => {
+      await api('POST', '/api/account/pin', { current_password: a.has_password ? F.value('current_password') : undefined, pin: F.value('pin') });
+      toast('PIN changed', 'good');
+      return true;
+    });
+  }
+  function newRecovery() {
+    formModal('New recovery code', [
+      ['current_password', 'Your current password', { type: 'password', maxlength: 128, autocomplete: 'current-password' }, (v) => (v ? '' : 'Enter your current password.')],
+    ], 'Make a new code', async (F) => {
+      const r = await api('POST', '/api/account/recovery', { current_password: F.value('current_password') });
+      await showRecoveryCode(r.recovery_code);
+      return true;
+    }, 'Your old recovery code stops working.');
+  }
+  async function signOutDevice() {
+    if (!(await confirmBox('Sign out of this device?', { ok: 'Sign out', detail: 'PIN unlock stops working here until someone signs in again with a username and password.' }))) return;
+    try { await api('POST', '/api/logout'); } catch (_) { /* offline is fine */ }
+    S.deviceTrusted = false;
+    LS.set('deviceTrusted', false);
+    signOutLocal();
+  }
+
+  function editStaff(p, done) {
+    const isNew = !p;
+    p = p || { name: '', username: '', role: 'staff', active: true };
+    modal((box, close) => {
+      const F = makeForm([
+        ['name', 'Name', { value: p.name, maxlength: 30 }, RULES.required('Name', 30)],
+        ['username', 'Username', { value: p.username || '', maxlength: 30, autocapitalize: 'none' }, (v) => (isNew || v ? RULES.username(v) : '')],
+        ['password', isNew ? 'Starting password' : 'New password', { type: 'password', maxlength: 128, autocomplete: 'new-password', placeholder: isNew ? '' : 'Leave empty to keep it' },
+          (v) => (isNew || v ? RULES.password(() => F.fields.username.input.value)(v) : ''), isNew ? 'Give this to the person. They can change it in Settings.' : 'Use this when someone forgets their password. They are signed out everywhere.'],
+        ['pin', 'PIN', { type: 'password', inputmode: 'numeric', maxlength: 8, placeholder: isNew ? '4 to 8 digits' : 'Leave empty to keep the PIN' }, (v) => (isNew || v ? RULES.pin(v) : '')],
+      ]);
+      const role = h('select', { 'data-field': 'role' }, h('option', { value: 'staff', selected: p.role === 'staff' }, 'Staff'), h('option', { value: 'owner', selected: p.role === 'owner' }, 'Owner'));
       const active = h('input', { type: 'checkbox', checked: p.active });
-      box.append(head(p.id ? 'Edit person' : 'New person', close), h('label', null, 'Name'), name, h('label', null, 'PIN'), pin, h('label', null, 'Role'), role,
-        p.id ? h('label', { class: 'check' }, active, 'Can sign in') : null,
-        h('button', { class: 'btn primary big block', style: { marginTop: '12px' }, onclick: async () => {
-          const body = { name: name.value, role: role.value, active: active.checked };
-          if (pin.value) body.pin = pin.value;
-          if (!p.id && !pin.value) { toast('Choose a PIN', 'bad'); return; }
-          if (await guard(() => api(p.id ? 'PUT' : 'POST', '/api/staff' + (p.id ? '/' + p.id : ''), body), 'Saved')) { close(); done(); }
-        } }, 'Save'));
+      const btn = h('button', { type: 'button', class: 'btn primary big block', style: { marginTop: '12px' } }, 'Save');
+      btn.onclick = async () => {
+        if (!F.validate()) return;
+        const body = { name: F.value('name'), role: role.value };
+        if (!isNew) body.active = active.checked;
+        if (F.value('username')) body.username = F.value('username').trim().toLowerCase();
+        if (F.value('password')) body.password = F.value('password');
+        if (F.value('pin')) body.pin = F.value('pin');
+        btn.disabled = true;
+        try {
+          await api(isNew ? 'POST' : 'PUT', '/api/staff' + (isNew ? '' : '/' + p.id), body);
+          toast('Saved', 'good');
+          close();
+          done();
+        } catch (e) { F.showError(e); } finally { btn.disabled = false; }
+      };
+      box.append(head(isNew ? 'New person' : 'Edit person', close),
+        h('form', { onsubmit: (e) => { e.preventDefault(); btn.click(); } }, ...F.els,
+          h('label', null, 'Role'), role,
+          isNew ? null : h('label', { class: 'check' }, active, 'Can sign in'),
+          F.general, btn));
     });
   }
 
@@ -1949,7 +2299,7 @@
     if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
     let status;
     try {
-      status = await api('GET', '/api/status', undefined, { noAuthRedirect: true, timeout: 5000 });
+      status = await api('GET', '/api/status?device=' + encodeURIComponent(S.deviceId), undefined, { noAuthRedirect: true, timeout: 5000 });
     } catch (e) {
       if (S.token && S.data) { renderApp(); connectStream(); return; } // keep selling offline
       app.replaceChildren(h('div', { class: 'login' }, h('h1', null, 'Cannot reach the till'),
@@ -1958,7 +2308,10 @@
         h('button', { class: 'btn primary big block', onclick: () => location.reload() }, 'Try again')));
       return;
     }
-    if (!status.setup_done) { renderSetup(); return; }
+    S.shopName = status.shop_name;
+    S.deviceTrusted = !!status.device_trusted;
+    LS.set('deviceTrusted', S.deviceTrusted);
+    if (!status.setup_done) { renderSignup(true); return; }
     if (!S.token) { renderLogin(); return; }
     try {
       await loadBoot();

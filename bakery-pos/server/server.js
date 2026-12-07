@@ -413,8 +413,15 @@ function stamp() {
   const p = (n) => String(n).padStart(2, '0');
   return `${localDate(d)}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
+// A backup name not used yet in dir: two backups in the same second (a backup, then a
+// reset or restore right after it) get -2, -3 and so on instead of failing.
+function freeName(dir, base) {
+  let name = `${base}.db`;
+  for (let i = 2; fs.existsSync(path.join(dir, name)); i++) name = `${base}-${i}.db`;
+  return name;
+}
 function backupNow(reason) {
-  const name = `bakery-${stamp()}-${reason}.db`;
+  const base = `bakery-${stamp()}-${reason}`;
   let dir = backupDir();
   let warning = null;
   try {
@@ -424,7 +431,7 @@ function backupNow(reason) {
     dir = path.join(DATA_DIR, 'backups');
     fs.mkdirSync(dir, { recursive: true });
   }
-  let file = path.join(dir, name);
+  let file = path.join(dir, freeName(dir, base));
   try {
     db.prepare('VACUUM INTO ?').run(file);
   } catch (e) {
@@ -432,7 +439,7 @@ function backupNow(reason) {
     warning = `Could not write to ${dir} (${e.code || e.message}). Saved to the local backups folder instead.`;
     dir = path.join(DATA_DIR, 'backups');
     fs.mkdirSync(dir, { recursive: true });
-    file = path.join(dir, name);
+    file = path.join(dir, freeName(dir, base));
     db.prepare('VACUUM INTO ?').run(file);
   }
   setSetting('last_backup', JSON.stringify({ at: nowIso(), file, warning }));

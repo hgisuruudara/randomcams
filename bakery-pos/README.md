@@ -59,27 +59,32 @@ Prices include VAT. VAT is off until the owner ticks "Add VAT to sales and show 
 - Day: event or location, cash float, costs (pitch fee, fuel, ingredients), and the end-of-day close with a cash count and the difference from the expected cash. Closing saves the leftover stock and makes a backup.
 - Settings: install button, screen mode (light, dark, high contrast for sunlight), text size, printer, shop details, my account, people and approvals, devices, backup and restore.
 
-## Receipt printer (SK50, 40 mm paper)
+## Receipt printer (SK58, 58 mm paper)
 
-The receipt follows the usual cafe layout: the logo, "Your order number is" and the order number in large print between dashed lines, the shop details, RECEIPT, the order and register number with the date, the items, Subtotal, the total, the payment method and, when VAT is on, the VAT included. A receipt gets longer with each item, as on any till roll. The till is set up for the SK50 black-and-white thermal printer with 40 mm paper. The 58 mm and 80 mm sizes are still available for other printers.
+The till is set up for the SINMARK SK58 mini thermal printer: 58 mm wide paper on rolls up to 40 mm across. It prints 48 mm wide (384 dots), centred, so about 5 mm of paper stays blank on each side. The 80 mm and 40 mm paper widths are still available for other printers.
 
-The till sends the receipt to the printer as a black-and-white picture, not as the printer's own small font. The letters are typewriter style in fixed columns, so all amounts line up on the right, and each letter is the same size on any paper (about 3.25 mm tall at Large). On 40 mm paper a line holds 23 letters at Large. A long item name wraps inside the space left of the amount, and the amount goes on its last line. There are no grey edges for the printer to turn into faint dots.
+The receipt follows the usual cafe layout: the logo, "Your order number is" and the order number in large print between dashed lines, the shop details, RECEIPT, the order and register number with the date, the items, Subtotal, the total, the payment method and, when VAT is on, the VAT included. A receipt gets longer with each item, as on any till roll.
 
-Under Settings, Receipt printing, each device has these settings:
+The till sends the receipt to the printer as a black-and-white picture, not as the printer's own font. The letters are typewriter style in fixed columns, so all amounts line up on the right, and each letter is the same size on any paper (about 3.25 mm tall at Large). On 58 mm paper a line holds 28 letters at Large and 31 at Normal. A long item name wraps inside the space left of the amount, and the amount goes on its last line.
 
-- Paper roll width: 40 mm (SK50), 58 mm or 80 mm.
-- Letter size on the receipt: Normal, Large (the default) or Extra large.
-- Darkness: Normal, Dark (the default) or Darkest. Dark draws every letter in bold, and Darkest also thickens each stroke.
-- Logo at the top of the receipt: Large (the default), Small or Off. Large prints the black-and-white shop logo about 31 mm wide on 40 mm paper and adds about 3 cm to each receipt. The logo is drawn darker when Darkness is set higher, and it also prints in Printer letters mode.
-- Print as: Sharp picture (the default) or Printer letters. Use Printer letters only if the picture comes out as random symbols. That mode still prints bold, double-struck and double-height.
-- Advanced: the print width in dots (312 for 40 mm paper, which prints 39 mm wide; if the right edge is cut off, run the Width test and lower it, for example to 288 for 36 mm) and "Ask the printer to heat more". The heat setting makes the print darker on many small printers. Turn it off if odd symbols appear at the top of the receipt.
+The Print button on a receipt opens the print dialog. It has the receipt at real size on the paper, every print setting, and Print. Changes there are saved for that device and are the same as under Settings, Receipt printing:
 
-A preview at real size shows how the receipt will look. Width test prints a frame with a mark every millimetre. All four edges of the frame should show on the paper. If the left or right edge is missing, lower the print width under Advanced in steps of 8 dots.
+- How to print: Print window, Through the laptop, Bluetooth, USB / serial, or Off.
+- Page in the print window (Print window only): Printer's paper (the default) lets the print window offer paper size, portrait or landscape, margins and scale. Exact receipt length makes the page as long as the receipt, so no blank paper follows, but the print window then hides those choices.
+- Paper width: 58 mm (SK58, the default), 80 mm or 40 mm.
+- Letter size: Normal, Large (the default) or Extra large.
+- Letter weight: Regular (the default, thin clear letters like a shop receipt), Bold, or Extra bold for a pale printer.
+- Logo at the top: Large (the default, about 31 mm wide), Small or Off.
+- Print as: Sharp picture (the default) or Printer letters. Use Printer letters only if the picture comes out as random symbols.
+- Advanced: the print width in dots (384 for 58 mm paper) and "Ask the printer to heat more", which makes the print darker on many small printers. Turn it off if odd symbols appear at the top of the receipt.
+- Print a receipt after every sale, and Cut the paper for printers with a cutter.
+
+Width test prints a frame with a mark every millimetre. All four edges of the frame should show on the paper. If the left or right edge is missing, lower the print width under Advanced in steps of 8 dots.
 
 How to connect the printer:
 
-- Through the laptop (best for the SK50): pair the printer with the laptop in Windows Bluetooth settings. Under More Bluetooth settings, COM Ports, note the Outgoing COM port, for example COM5. Type it under Settings, Printer on the laptop, and click Test print. Any device, phone included, can then print through the laptop.
-- Print dialog: uses the Windows printer driver, if you installed one. In the printer's settings choose a 40 mm paper size with no margins, and print at 100% scale, not "fit to page". If the driver has a darkness or density setting, turn it up.
+- Through the laptop: pair the printer with the laptop in Windows Bluetooth settings. Under More Bluetooth settings, COM Ports, note the Outgoing COM port, for example COM5. Type it under Settings, Printer on the laptop, and click Test print. Any device, phone included, can then print through the laptop.
+- Print window: uses the Windows printer driver. In the print window choose the SK58, 58 mm paper, portrait, no margins and 100% scale, not "fit to page". If the driver has a darkness or density setting, turn it up.
 - Bluetooth and USB / serial: Edge or Chrome on the laptop connects to the printer directly.
 
 If the print is still pale, check that the paper is thermal paper and that its coated side faces the print head. Test by scratching the paper with a fingernail: the coated side turns dark. Old or cheap rolls also print pale, and so does a printer whose battery is low.

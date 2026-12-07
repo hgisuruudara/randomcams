@@ -10,8 +10,8 @@
   // Paper presets. "dots" is the printable width at 8 dots per mm (203 dpi).
   // Narrow 40 mm rolls print about 32 mm wide; the width test shows the real edge.
   const PAPER = {
+    '58': { mm: 58, dots: 384 }, // SK58: prints 48 mm wide, centred on the paper
     '40': { mm: 40, dots: 312 }, // prints 39 mm wide
-    '58': { mm: 58, dots: 384 },
     '80': { mm: 80, dots: 576 },
   };
   // Text height in printer dots (8 dots = 1 mm), so letters stay the same
@@ -180,7 +180,7 @@
   const CELL = { normal: [12, 24], large: [13, 26], xlarge: [15, 30] };
   const MONO = 'Consolas, "Lucida Console", "DejaVu Sans Mono", "Liberation Mono", "Courier New", monospace';
   function toCanvas(rows, o) {
-    const W = o.dots || 312;
+    const W = o.dots || 384;
     const [cw, ch] = CELL[o.size] || CELL.large;
     const heavy = o.darkness !== 'normal';              // bold letters
     const stroke = o.darkness === 'darkest' ? 0.5 : 0; // Darkest also thickens each stroke a little
@@ -281,7 +281,7 @@
 
   // A test strip that shows where the paper edge cuts off the print.
   function widthTestCanvas(o) {
-    const W = o.dots || 312;
+    const W = o.dots || 384;
     const cv = document.createElement('canvas');
     cv.width = W;
     cv.height = 200;
@@ -351,12 +351,12 @@
     return out;
   }
   function textChars(o) {
-    const dots = o.dots || 312;
+    const dots = o.dots || 384;
     return Math.floor(dots / (o.size === 'xlarge' && dots >= 384 ? 24 : 12)); // font A is 12 dots wide
   }
   function toEscPosText(rows, o = {}) {
     const W = textChars(o);
-    const wide = o.size === 'xlarge' && (o.dots || 312) >= 384;
+    const wide = o.size === 'xlarge' && (o.dots || 384) >= 384;
     const size = wide ? 0x11 : o.size === 'normal' ? 0x00 : 0x01; // double height keeps the letters per line
     const b = [ESC, 0x40, ESC, 0x74, 0x00, ESC, 0x4d, 0x00, ESC, 0x45, 1, ESC, 0x47, 1];
     if (o.heat) b.push(...heatCommands(o.darkness));
@@ -373,14 +373,19 @@
 
   // ---- browser print dialog: print the same picture at its real size ----
   function canvasToHtml(cv, o = {}) {
-    const paper = PAPER[o.paper] || PAPER['40'];
+    const paper = PAPER[o.paper] || PAPER['58'];
     const mmWide = cv.width / 8;
-    const sideMm = Math.max(0, (paper.mm - mmWide) / 2).toFixed(1);
+    // 'receipt': the page is exactly the receipt, so no blank paper follows, but the print
+    // window then hides paper size and portrait/landscape. Otherwise the print window
+    // offers them and uses the printer's own paper.
+    const page = o.page === 'receipt'
+      ? `@page { size: ${paper.mm}mm ${Math.ceil(cv.height / 8 + 8)}mm; margin: 0; }`
+      : '@page { margin: 0; }';
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Receipt</title><style>
-      @page { size: ${paper.mm}mm ${Math.ceil(cv.height / 8 + 8)}mm; margin: 0; }
+      ${page}
       html, body { margin: 0; padding: 0; background: #fff; }
-      body { padding: 1mm ${sideMm}mm 6mm; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-      img { display: block; width: ${mmWide}mm; image-rendering: pixelated; image-rendering: crisp-edges; }
+      body { padding: 1mm 0 6mm; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      img { display: block; margin: 0 auto; width: ${mmWide}mm; max-width: 100%; image-rendering: pixelated; image-rendering: crisp-edges; }
     </style></head><body><img src="${cv.toDataURL('image/png')}"></body></html>`;
   }
 

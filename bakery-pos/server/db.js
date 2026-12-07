@@ -83,6 +83,10 @@ CREATE TABLE IF NOT EXISTS sale_lines (
   unit_price INTEGER NOT NULL CHECK (unit_price >= 0), addons TEXT, note TEXT,
   free INTEGER NOT NULL DEFAULT 0, line_total INTEGER NOT NULL,
   tax_rate REAL NOT NULL DEFAULT 0, components TEXT, category TEXT);
+-- Deleted orders and resets, kept so the owner can see who removed what.
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, action TEXT NOT NULL, staff_name TEXT,
+  approved_by TEXT, reason TEXT, summary TEXT, detail TEXT);
 CREATE INDEX IF NOT EXISTS idx_sales_day ON sales(day_id);
 CREATE INDEX IF NOT EXISTS idx_lines_sale ON sale_lines(sale_id);
 `;

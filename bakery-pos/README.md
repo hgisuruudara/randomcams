@@ -53,7 +53,7 @@ Prices include tax (GST or VAT). Each item can have its own tax rate, for exampl
 
 - Order: large item buttons with search by name or barcode (a USB barcode scanner works), categories, meal deals, add-ons, a note per item, customer name, discount by amount or percent, free items, undo and cancel, and a running total. Payment by cash (with change calculator and note buttons), card or mobile pay. Card payments are taken on your own card reader; the app only records the method and amount.
 - Queue: open orders with items, notes and waiting time; tap Ready, then Collected. A sound plays for each new order.
-- Sales: the day's sales, reprint, QR code or email receipt, and refunds with a reason.
+- Sales: the day's sales, reprint, QR code or email receipt, refunds with a reason, and deleting an order taken by mistake (an owner approves with their PIN).
 - Reports: live totals for today, cash, card and mobile totals, best sellers, weekly and monthly totals, events compared with costs and profit, the tax summary per rate, and CSV or Excel export.
 - Menu: items with price, category, allergens, barcode and photo, add-ons, meal deals, saved menus (for example summer market and winter) with one-tap switching, sold-out switches and stock counts.
 - Day: event or location, cash float, costs (pitch fee, fuel, ingredients), and the end-of-day close with a cash count and the difference from the expected cash. Closing saves the leftover stock and makes a backup.
@@ -82,6 +82,14 @@ How to connect the printer:
 - Bluetooth and USB / serial: Edge or Chrome on the laptop connects to the printer directly.
 
 If the print is still pale, check that the paper is thermal paper and that its coated side faces the print head. Test by scratching the paper with a fingernail: the coated side turns dark. Old or cheap rolls also print pale, and so does a printer whose battery is low.
+
+## Deleting mistaken or test orders
+
+To delete one order, open it under Sales (or tap Delete this order on the receipt right after the sale), choose or type a reason, and have an owner type their PIN. Staff can start the deletion, but it only goes through with an owner's PIN. The items go back in stock unless you untick the box. If it was the last order of the day, its order number is used again for the next order. Use Refund instead when a customer paid and gets the money back, so the refund stays in the reports.
+
+To start fresh, for example after practising, an owner goes to Settings, Delete test or mistaken sales. Clear today's sales deletes the open day's sales and restarts the order numbers at 1. Clear all sales and start fresh deletes every sale, closed day and cost, so order and invoice numbers start again at 1. The menu, stock, people and settings stay. Both need the owner's password and the word RESET typed in. A backup is made first, so a reset can be undone with Restore.
+
+Every deletion and reset is listed in the log on the same page, with the time, who asked, who approved and the reason.
 
 ## Backup and restore
 

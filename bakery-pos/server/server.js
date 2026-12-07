@@ -1406,6 +1406,106 @@ route('POST', /^\/api\/sales\/([A-Za-z0-9-]+)\/refund$/, async ({ req, m, sess }
   return { ok: true };
 });
 
+// ---- deleting orders (mistakes and tests) ----
+function audit(action, sess, approvedBy, reason, summary, detail) {
+  db.prepare('INSERT INTO audit_log(at, action, staff_name, approved_by, reason, summary, detail) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(nowIso(), action, sess.staff_name, approvedBy || null, reason || null, summary || null, detail ? JSON.stringify(detail) : null);
+}
+// An owner approves by typing their PIN on the device that asks.
+function ownerByPin(req, pin) {
+  const ip = clientIp(req);
+  pinLimit.check(ip);
+  const p = String(pin || '');
+  if (!/^\d{4,8}$/.test(p)) V.fail('approver_pin', 'Enter an owner PIN (4 to 8 digits).');
+  const owner = db.prepare("SELECT * FROM staff WHERE role = 'owner' AND active = 1 AND pending = 0").all().find((s) => checkPin(p, s.pin_hash));
+  if (!owner) {
+    pinLimit.fail(ip);
+    V.fail('approver_pin', 'That is not an owner PIN.');
+  }
+  pinLimit.ok(ip);
+  return owner;
+}
+function needOwnerPassword(sess, password) {
+  const st = db.prepare('SELECT * FROM staff WHERE id = ?').get(sess.staff_id);
+  if (!st.password_hash) V.fail('password', 'Set a password for your account first (Settings, My account).');
+  if (typeof password !== 'string' || !password) V.fail('password', 'Enter your password.');
+  if (accountLocked(st)) throw new HttpError(429, 'Too many wrong passwords. Try again later.');
+  if (!checkPin(password, st.password_hash)) { noteFailedLogin(st); V.fail('password', 'Your password is wrong.'); }
+}
+// Remove sales for good. Items of sales that were not refunded go back in stock if asked.
+function removeSales(sales, restock) {
+  let stockChanged = false;
+  for (const s of sales) {
+    if (restock && !s.refunded) stockChanged = applyStock(s.lines, +1) || stockChanged;
+    db.prepare('DELETE FROM sale_lines WHERE sale_id = ?').run(s.id);
+    db.prepare('DELETE FROM sales WHERE id = ?').run(s.id);
+  }
+  return stockChanged;
+}
+const saleSummary = (s) => `Order ${s.order_label || s.order_no} (invoice ${s.invoice_no}), ${(s.total / 100).toFixed(2)} ${s.payment_method}, ${s.lines.map((l) => `${l.qty} ${l.name}`).join(', ')}`;
+
+route('POST', /^\/api\/sales\/([A-Za-z0-9-]+)\/delete$/, async ({ req, m, sess }) => {
+  const b = await readJson(req);
+  const reason = V.str(b.reason, 'reason', 'Reason', { required: true, min: 3, max: 200 });
+  const restock = b.restock === undefined ? true : V.bool(b.restock, 'restock', 'Put back in stock');
+  const s = saleFull(m[1]);
+  if (!s) throw new HttpError(404, 'Order not found. It may already be deleted.');
+  const owner = ownerByPin(req, b.approver_pin);
+  let stockChanged = false;
+  tx(db, () => {
+    stockChanged = removeSales([s], restock);
+    // If it was the last order of the open day, give its number back.
+    const day = currentDay();
+    if (day && day.id === s.day_id && day.next_order_no === s.order_no + 1) {
+      db.prepare('UPDATE days SET next_order_no = ? WHERE id = ?').run(s.order_no, day.id);
+    }
+    audit('delete_order', sess, owner.name, reason, saleSummary(s), s);
+  });
+  broadcast('sales', { event: 'delete', id: s.id });
+  if (stockChanged) broadcast('menu');
+  return { ok: true, approved_by: owner.name };
+});
+
+// Clear test sales before going live, or today's sales after practising.
+route('POST', /^\/api\/sales\/reset$/, async ({ req, sess }) => {
+  requireOwner(sess);
+  const b = await readJson(req);
+  const scope = V.oneOf(b.scope, 'scope', 'What to delete', ['today', 'all']);
+  if (b.confirm !== 'RESET') V.fail('confirm', 'Type RESET in capital letters to confirm.');
+  needOwnerPassword(sess, b.password);
+  const restock = V.bool(b.restock, 'restock', 'Put back in stock');
+  const day = currentDay();
+  if (scope === 'today' && !day) V.fail('scope', 'No day is open, so there are no sales for today.');
+  const backup = backupNow('before-reset'); // a copy of everything first
+  let count = 0, total = 0, stockChanged = false;
+  tx(db, () => {
+    const ids = scope === 'all'
+      ? db.prepare('SELECT id FROM sales').all()
+      : db.prepare('SELECT id FROM sales WHERE day_id = ?').all(day.id);
+    const sales = ids.map((r) => saleFull(r.id)).filter(Boolean);
+    count = sales.length;
+    total = sales.reduce((t, s) => t + (s.refunded ? 0 : s.total), 0);
+    stockChanged = removeSales(sales, restock);
+    if (scope === 'all') {
+      db.exec('DELETE FROM costs; DELETE FROM days;');
+    } else {
+      db.prepare('UPDATE days SET next_order_no = 1 WHERE id = ?').run(day.id);
+    }
+    audit('reset_sales', sess, sess.staff_name, scope === 'all' ? 'All sales, days and costs' : "Today's sales",
+      `${count} orders deleted, ${(total / 100).toFixed(2)} in takings. Backup: ${path.basename(backup.file)}`, { scope, count, total, backup: path.basename(backup.file) });
+  });
+  broadcast('sales', { event: 'reset' });
+  broadcast('day');
+  if (stockChanged) broadcast('menu');
+  return { ok: true, count, total, backup: path.basename(backup.file), warning: backup.warning || null };
+});
+
+route('GET', /^\/api\/audit$/, ({ sess, url }) => {
+  requireOwner(sess);
+  const limit = V.int(url.searchParams.get('limit') || 50, 'limit', 'Limit', { min: 1, max: 500 });
+  return db.prepare('SELECT id, at, action, staff_name, approved_by, reason, summary FROM audit_log ORDER BY id DESC LIMIT ?').all(limit);
+});
+
 // ---- reports ----
 route('GET', /^\/api\/reports\/period$/, ({ url }) => {
   const q = url.searchParams;

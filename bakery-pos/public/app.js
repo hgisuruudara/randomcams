@@ -178,6 +178,11 @@
       setOnline(true);
       if (m.topic === 'reload') { location.reload(); return; }
       if (m.topic === 'menu' || m.topic === 'settings' || m.topic === 'day') reloadBoot();
+      if (m.topic === 'sales' && (m.event === 'delete' || m.event === 'reset')) {
+        const sending = new Set(S.outbox.filter((o) => o.kind === 'sale').map((o) => o.body.id));
+        S.localSales = S.localSales.filter((x) => sending.has(x.id) && (m.event === 'reset' || x.id !== m.id));
+        LS.set('localSales', S.localSales);
+      }
       if (m.topic === 'sales' || m.topic === 'day') {
         if (m.event === 'new' && !S.myRecent.has(m.id)) beep();
         refreshQueue();
@@ -1281,9 +1286,42 @@
         h('div', { class: 'receipt-pre' }, receiptText(sale)),
         !fresh && !sale.refunded && !sale.pending ? h('button', { class: 'btn danger block', style: { marginTop: '8px' }, onclick: () => { close(); refundDialog(sale); } }, 'Refund this sale') : null,
         fresh ? h('button', { class: 'btn primary big block', style: { marginTop: '8px' }, onclick: close }, 'New order') : null,
+        !sale.pending ? h('button', { class: 'btn link block', style: { marginTop: '6px' }, onclick: () => { close(); deleteOrderDialog(sale); } }, 'Delete this order (mistake or test)') : null,
       );
     }, { cls: '' });
   }
+  // Remove an order taken by mistake or for testing. An owner approves with their PIN.
+  function deleteOrderDialog(sale) {
+    modal((box, close) => {
+      const F = makeForm([
+        ['reason', 'Reason', { maxlength: 200, placeholder: 'Why is this order deleted?' }, (v) => (v.trim().length < 3 ? 'Enter a reason (at least 3 letters).' : '')],
+        ['restock', 'Put the items back in stock', { type: 'checkbox', checked: !sale.refunded }],
+        ['approver_pin', 'Owner PIN to approve', { type: 'password', inputmode: 'numeric', maxlength: 8, autocomplete: 'off' }, (v) => (/^\d{4,8}$/.test(v) ? '' : 'An owner types their PIN here.')],
+      ]);
+      const quick = ['Test order', 'Entered by mistake', 'Duplicate order', 'Customer left before paying'].map((q) => h('button', { type: 'button', class: 'btn small', onclick: () => { F.fields.reason.input.value = q; F.fields.reason.input.dispatchEvent(new Event('input')); } }, q));
+      const btn = h('button', { type: 'button', class: 'btn danger solid big block', style: { marginTop: '12px' } }, 'Delete order');
+      btn.onclick = async () => {
+        if (!F.validate()) return;
+        btn.disabled = true;
+        try {
+          const r = await api('POST', `/api/sales/${sale.id}/delete`, { reason: F.value('reason').trim(), restock: F.value('restock'), approver_pin: F.value('approver_pin') });
+          toast(`Order ${orderLabel(sale)} deleted. Approved by ${r.approved_by}.`, 'good');
+          close();
+          refreshQueue();
+          refreshView('sales');
+        } catch (e) {
+          F.fields.approver_pin.input.value = '';
+          F.showError(e);
+        } finally { btn.disabled = false; }
+      };
+      box.append(head(`Delete order ${orderLabel(sale)}`, close),
+        h('div', { class: 'warnbox' }, `This removes the order (${money(sale.total)}) from sales, reports and the queue for good. Use Refund instead if the customer paid and gets the money back.`),
+        h('form', { onsubmit: (e) => { e.preventDefault(); btn.click(); } },
+          F.els[0], h('div', { class: 'chipset', style: { margin: '4px 0 8px' } }, quick), ...F.els.slice(1), F.general, btn),
+        h('p', { class: 'small muted' }, 'The deletion is saved in the log under Settings, with who asked, who approved and why.'));
+    });
+  }
+
   function refundDialog(sale) {
     modal((box, close) => {
       const reason = h('input', { placeholder: 'Reason for the refund', maxlength: 200 });
@@ -2160,6 +2198,28 @@
         devBox));
       loadDevices();
 
+      // --- clear test sales, and the log of deleted orders ---
+      const logBox = h('div');
+      const loadLog = async () => {
+        const list = await guard(() => api('GET', '/api/audit?limit=30'));
+        if (!list) return;
+        logBox.replaceChildren(list.length ? h('div', { class: 'list' }, list.map((x) => h('div', { class: 'li' },
+          h('div', { class: 'grow' },
+            h('div', { style: { fontWeight: 600 } }, (x.action === 'reset_sales' ? 'Sales cleared: ' : 'Order deleted: ') + (x.reason || '')),
+            h('div', { class: 'small' }, x.summary || ''),
+            h('div', { class: 'small muted' }, `${new Date(x.at).toLocaleString()} · asked by ${x.staff_name || '?'}${x.approved_by ? ' · approved by ' + x.approved_by : ''}`))))) : h('p', { class: 'muted small' }, 'Nothing deleted yet.'));
+      };
+      page.append(h('div', { class: 'card' },
+        h('h2', null, 'Delete test or mistaken sales'),
+        h('p', { class: 'muted small' }, 'To delete one order, open it under Sales and tap "Delete this order". An owner approves with their PIN.'),
+        h('p', { class: 'muted small' }, 'To start fresh, for example after practising, clear the sales below. A backup is made first, so it can be undone with Restore.'),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn danger', onclick: () => resetSalesDialog('today', loadLog) }, 'Clear today\'s sales'),
+          h('button', { class: 'btn danger', onclick: () => resetSalesDialog('all', loadLog) }, 'Clear all sales and start fresh')),
+        h('h3', { style: { marginTop: '14px' } }, 'Log of deleted orders'),
+        logBox));
+      loadLog();
+
       // --- backup ---
       const bdir = h('input', { value: st.backup_dir || '', placeholder: 'e.g. E:\\TillBackup', 'data-field': 'backup_dir' });
       const btime = h('input', { type: 'time', value: st.backup_time || '23:30', 'data-field': 'backup_time', style: { maxWidth: '160px' } });
@@ -2219,6 +2279,39 @@
         h('button', { class: 'btn', onclick: switchUser }, 'Lock and switch person'),
         h('button', { class: 'btn danger', onclick: signOutDevice }, 'Sign out of this device'))));
     loadAccount();
+  }
+  function resetSalesDialog(scope, done) {
+    const all = scope === 'all';
+    modal((box, close) => {
+      const F = makeForm([
+        ['restock', 'Put the sold items back in stock', { type: 'checkbox', checked: true }],
+        ['password', 'Your password', { type: 'password', maxlength: 128, autocomplete: 'current-password' }, (v) => (v ? '' : 'Enter your password.')],
+        ['confirm', 'Type RESET to confirm', { maxlength: 5, autocapitalize: 'characters', autocomplete: 'off' }, (v) => (v === 'RESET' ? '' : 'Type RESET in capital letters.')],
+      ]);
+      const btn = h('button', { type: 'button', class: 'btn danger solid big block', style: { marginTop: '12px' } }, all ? 'Delete all sales' : 'Delete today\'s sales');
+      btn.onclick = async () => {
+        if (!F.validate()) return;
+        btn.disabled = true;
+        try {
+          const r = await api('POST', '/api/sales/reset', { scope, restock: F.value('restock'), password: F.value('password'), confirm: F.value('confirm') }, { timeout: 60000 });
+          toast(`${r.count} orders deleted. Backup saved as ${r.backup}.`, 'good');
+          if (r.warning) toast(r.warning, 'bad');
+          close();
+          await loadBoot();
+          refreshQueue();
+          done();
+        } catch (e) {
+          F.fields.password.input.value = '';
+          F.showError(e);
+        } finally { btn.disabled = false; }
+      };
+      box.append(head(all ? 'Clear all sales' : 'Clear today\'s sales', close),
+        h('div', { class: 'badbox' }, all
+          ? 'Every sale, every closed day and every cost is deleted. Order and invoice numbers start again at 1. The menu, stock, people and settings stay.'
+          : 'Every sale of the open day is deleted and order numbers start again at 1. Earlier days stay.'),
+        h('p', { class: 'small muted' }, 'A backup of everything is made first. Sales still waiting on a phone that is offline are sent later and are not deleted.'),
+        h('form', { onsubmit: (e) => { e.preventDefault(); btn.click(); } }, ...F.els, F.general, btn));
+    });
   }
   async function doRestore(fn) {
     if (!(await confirmBox('Restore this backup?', { ok: 'Restore', detail: 'All current data is replaced. A safety backup of the current data is made first.' }))) return;

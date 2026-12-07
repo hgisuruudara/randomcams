@@ -64,7 +64,7 @@
 
   // ---------- state ----------
   const dev = Object.assign({
-    theme: 'light', size: 'normal', printMode: 'browser', paper: '40', dots: 256,
+    theme: 'light', size: 'normal', printMode: 'browser', paper: '40', dots: 312,
     printStyle: 'image', printSize: 'large', darkness: 'dark', heat: false, logo: 'large',
     autoPrint: false, cut: false, sound: true,
   }, LS.get('device', {}));
@@ -72,6 +72,8 @@
   if (!dev.printSize) Object.assign(dev, { printStyle: 'image', printSize: 'large', darkness: 'dark', heat: false });
   if (!dev.dots) dev.dots = (window.Receipt.PAPER[dev.paper] || window.Receipt.PAPER['40']).dots;
   delete dev.chars;
+  // 40 mm paper used to print 32 mm wide; it now prints 39 mm wide unless someone chose another width.
+  if (!dev.wide39) { if (dev.paper === '40' && Number(dev.dots) === 256) dev.dots = 312; dev.wide39 = true; LS.set('device', dev); }
   if (!dev.logo) dev.logo = 'large';
   const S = {
     token: LS.get('token', null),
@@ -2053,7 +2055,7 @@
       h('label', null, 'Print as'), choice('printStyle', [['image', 'Sharp picture (best)'], ['text', 'Printer letters (older printers)']], drawPreview),
       h('p', { class: 'small muted' }, 'Sharp picture draws the receipt in large bold black letters and works on most thermal printers. Use Printer letters only if the picture comes out as random symbols.'),
       h('details', null, h('summary', null, 'Advanced'),
-        h('label', null, 'Print width in dots (8 dots = 1 mm). 40 mm paper: 256. 58 mm: 384.'), dots,
+        h('label', null, 'Print width in dots (8 dots = 1 mm). 40 mm paper: 312 (39 mm). 58 mm: 384.'), dots,
         h('label', { class: 'check' }, heat, 'Ask the printer to heat more (darker on many small printers; turn off if odd symbols print)')),
       h('label', { class: 'check' }, autoPrint, 'Print a receipt after every sale'),
       h('label', { class: 'check' }, cut, 'Cut the paper (only for printers with a cutter)'),

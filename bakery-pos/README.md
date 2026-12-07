@@ -72,7 +72,7 @@ Under Settings, Receipt printing, each device has these settings:
 - Darkness: Normal, Dark (the default) or Darkest. Dark draws every letter in bold, and Darkest also thickens each stroke.
 - Logo at the top of the receipt: Large (the default), Small or Off. Large prints the black-and-white shop logo about 31 mm wide on 40 mm paper and adds about 3 cm to each receipt. The logo is drawn darker when Darkness is set higher, and it also prints in Printer letters mode.
 - Print as: Sharp picture (the default) or Printer letters. Use Printer letters only if the picture comes out as random symbols. That mode still prints bold, double-struck and double-height.
-- Advanced: the print width in dots (256 for 40 mm paper, which prints 32 mm wide) and "Ask the printer to heat more". The heat setting makes the print darker on many small printers. Turn it off if odd symbols appear at the top of the receipt.
+- Advanced: the print width in dots (312 for 40 mm paper, which prints 39 mm wide; if the right edge is cut off, run the Width test and lower it, for example to 288 for 36 mm) and "Ask the printer to heat more". The heat setting makes the print darker on many small printers. Turn it off if odd symbols appear at the top of the receipt.
 
 A preview at real size shows how the receipt will look. Width test prints a frame with a mark every millimetre. All four edges of the frame should show on the paper. If the left or right edge is missing, lower the print width under Advanced in steps of 8 dots.
 

@@ -10,7 +10,7 @@
   // Paper presets. "dots" is the printable width at 8 dots per mm (203 dpi).
   // Narrow 40 mm rolls print about 32 mm wide; the width test shows the real edge.
   const PAPER = {
-    '40': { mm: 40, dots: 256 },
+    '40': { mm: 40, dots: 312 }, // prints 39 mm wide
     '58': { mm: 58, dots: 384 },
     '80': { mm: 80, dots: 576 },
   };
@@ -166,7 +166,7 @@
   // ---- picture of the receipt, pure black on white ----
   // o: { dots, size: normal|large|xlarge, darkness: normal|dark|darkest }
   function toCanvas(rows, o) {
-    const W = o.dots || 256;
+    const W = o.dots || 312;
     const base = TEXT_PX[o.size] || TEXT_PX.large;
     const heavy = o.darkness !== 'normal';              // bold letters everywhere
     const stroke = o.darkness === 'darkest' ? 2 : o.darkness === 'dark' ? 1 : 0; // thicker strokes
@@ -201,7 +201,7 @@
     // logo first, centred
     const logoShare = LOGO_SIZE[o.logo];
     if (logoShare && logoImg) {
-      const lw = Math.round(inner * logoShare);
+      const lw = Math.round(Math.min(inner, 248) * logoShare); // about 31 mm at most, so wider paper does not make it longer
       const lh = Math.round(lw * logoImg.naturalHeight / logoImg.naturalWidth);
       ops.push({ logo: true, x: Math.round((W - lw) / 2), y, w: lw, h: lh });
       y += lh + 8;
@@ -212,13 +212,13 @@
       while (size > 14 && width(t, size, bold) > inner) size -= 1;
       ops.push({ t, px: size, bold, x, align, y });
     };
-    const step = (px) => { y += Math.round(px * 1.25); };
+    const step = (px) => { y += Math.round(px * 1.4); }; // clear space between lines
     const indentPx = (n) => Math.round(n * base * 0.5);
 
     for (const r of rows) {
       if (r.shop && ops.length && ops[0].logo) continue;
       if (r.kind === 'rule') { ops.push({ rule: true, y: y + 5 }); y += 14; continue; }
-      if (r.kind === 'blank') { y += Math.round(base * 0.4); continue; }
+      if (r.kind === 'blank') { y += Math.round(base * 0.5); continue; }
       if (r.kind === 'big') {
         let px = Math.round(base * 3.4);
         while (px > base && width(r.text, px, true) > inner) px -= 2;
@@ -308,7 +308,7 @@
 
   // A test strip that shows where the paper edge cuts off the print.
   function widthTestCanvas(o) {
-    const W = o.dots || 256;
+    const W = o.dots || 312;
     const cv = document.createElement('canvas');
     cv.width = W;
     cv.height = 200;
@@ -378,12 +378,12 @@
     return out;
   }
   function textChars(o) {
-    const dots = o.dots || 256;
+    const dots = o.dots || 312;
     return Math.floor(dots / (o.size === 'xlarge' && dots >= 384 ? 24 : 12)); // font A is 12 dots wide
   }
   function toEscPosText(rows, o = {}) {
     const W = textChars(o);
-    const wide = o.size === 'xlarge' && (o.dots || 256) >= 384;
+    const wide = o.size === 'xlarge' && (o.dots || 312) >= 384;
     const size = wide ? 0x11 : o.size === 'normal' ? 0x00 : 0x01; // double height keeps the letters per line
     const b = [ESC, 0x40, ESC, 0x74, 0x00, ESC, 0x4d, 0x00, ESC, 0x45, 1, ESC, 0x47, 1];
     if (o.heat) b.push(...heatCommands(o.darkness));

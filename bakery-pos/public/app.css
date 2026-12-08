@@ -62,6 +62,7 @@ h2 { font-size: 1.3em; } h3 { font-size: 1.08em; }
 .btn.block { width: 100%; }
 .btn.big { min-height: 64px; font-size: 1.2em; }
 .btn.on { background: var(--accent-soft); border-color: var(--accent); }
+.btn.likely { border-color: var(--accent); border-style: dashed; }
 [data-theme="contrast"] .btn.on { background: #ffe600; color: #000; }
 .chip { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--panel2); font-size: .78em; border: var(--border-w) solid var(--line); }
 .chip.warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }

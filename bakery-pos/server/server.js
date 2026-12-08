@@ -503,7 +503,7 @@ function listPrinters() {
 }
 function printRaw(buf) {
   const target = (getSettings().printer_target || '').trim();
-  if (!target) bad('No printer is set up on the laptop. Add one in Settings > Printer.');
+  if (!target) bad('No printer is chosen on the laptop yet. The owner chooses it in Settings, Printer on the laptop.');
   return new Promise((resolve, reject) => {
     if (target.startsWith('printer:')) {
       // A printer installed in Windows, by name: the bytes go to it as RAW data, so the
@@ -939,6 +939,7 @@ function bootstrap(sess) {
     events: db.prepare('SELECT * FROM events ORDER BY active DESC, name').all(),
     day: currentDay(),
     lan: lanAddresses().map((a) => `http://${a}:${PORT}`),
+    laptop: { windows: process.platform === 'win32' },
     server_time: nowIso(),
   };
 }

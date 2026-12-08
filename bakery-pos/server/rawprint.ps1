@@ -39,8 +39,16 @@ public static class TillRawPrint {
       DOCINFO di = new DOCINFO();
       di.pDocName = "Receipt";
       di.pDataType = "RAW";
-      if (StartDocPrinter(h, 1, di) == 0)
-        throw new Exception("The printer did not accept the receipt (error " + Marshal.GetLastWin32Error() + ").");
+      if (StartDocPrinter(h, 1, di) == 0) {
+        int err = Marshal.GetLastWin32Error();
+        // 1804: the driver (a v4 driver) takes no RAW data. XPS_PASS also hands the bytes
+        // to the printer unchanged.
+        if (err == 1804) {
+          di.pDataType = "XPS_PASS";
+          err = StartDocPrinter(h, 1, di) == 0 ? Marshal.GetLastWin32Error() : 0;
+        }
+        if (err != 0) throw new Exception("The printer did not accept the receipt (error " + err + ").");
+      }
       try {
         StartPagePrinter(h);
         int written;

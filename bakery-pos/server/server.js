@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { exec } = require('node:child_process');
+const { exec, execFile } = require('node:child_process');
 const { open, tx, isSqliteFile } = require('./db');
 const { toCsv, toXlsx } = require('./export');
 const { computeTotals } = require('../public/shared/calc.js');
@@ -489,10 +489,37 @@ setInterval(() => {
 }, 60 * 1000).unref();
 
 // ---------- printing through the laptop ----------
+const RAWPRINT = path.join(__dirname, 'rawprint.ps1');
+// Names of the printers installed in Windows (empty on other systems).
+function listPrinters() {
+  if (process.platform !== 'win32') return Promise.resolve([]);
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', RAWPRINT, '-List'],
+      { timeout: 30000, windowsHide: true }, (err, out) => {
+        if (err) { console.error('Could not list printers:', err.message); return resolve([]); }
+        resolve(String(out).split(/\r?\n/).map((x) => x.trim()).filter(Boolean));
+      });
+  });
+}
 function printRaw(buf) {
   const target = (getSettings().printer_target || '').trim();
   if (!target) bad('No printer is set up on the laptop. Add one in Settings > Printer.');
   return new Promise((resolve, reject) => {
+    if (target.startsWith('printer:')) {
+      // A printer installed in Windows, by name: the bytes go to it as RAW data, so the
+      // driver's paper size, margins and scaling play no part.
+      const name = target.slice(8).trim();
+      if (process.platform !== 'win32') return reject(new HttpError(400, 'Printing to a Windows printer by name only works when the till runs on Windows.'));
+      const tmp = path.join(os.tmpdir(), `receipt-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.bin`);
+      fs.writeFileSync(tmp, buf);
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', RAWPRINT, '-Printer', name, '-File', tmp],
+        { timeout: 60000, windowsHide: true }, (err, _out, stderr) => {
+          fs.unlink(tmp, () => {});
+          if (err) reject(new HttpError(500, `Could not print on ${name}: ` + (String(stderr || '').trim() || err.message).slice(0, 200)));
+          else resolve();
+        });
+      return;
+    }
     if (target.startsWith('cmd:')) {
       const tmp = path.join(os.tmpdir(), `receipt-${Date.now()}.bin`);
       fs.writeFileSync(tmp, buf);
@@ -956,8 +983,13 @@ const SETTING_RULES = {
   backup_time: (v) => V.time(v, 'backup_time', 'Backup time'),
   printer_target: (v) => {
     const t = V.str(v, 'printer_target', 'Printer', { max: 200 });
+    if (t.startsWith('printer:')) {
+      const name = t.slice(8).trim();
+      if (!name || /[\x00-\x1f"]/.test(name)) V.fail('printer_target', 'Choose a printer from the list.');
+      return 'printer:' + name;
+    }
     if (t && !t.startsWith('cmd:') && !/^COM\d{1,3}$/i.test(t) && !path.isAbsolute(t) && !t.startsWith('\\\\')) {
-      V.fail('printer_target', 'Printer must be a COM port (COM5), a device path, or a command starting with cmd:.');
+      V.fail('printer_target', 'Printer must be a printer from the list, a COM port (COM5), a device path, or a command starting with cmd:.');
     }
     if (t.startsWith('cmd:') && !t.includes('{file}')) V.fail('printer_target', 'A printer command must include {file}.');
     return t;
@@ -1623,6 +1655,10 @@ route('POST', /^\/api\/restore-upload$/, async ({ req, sess }) => {
 });
 
 // ---- printing on the laptop's printer ----
+route('GET', /^\/api\/printers$/, async ({ sess }) => {
+  requireOwner(sess);
+  return { windows: process.platform === 'win32', printers: await listPrinters() };
+});
 route('POST', /^\/api\/print$/, async ({ req }) => {
   const b = await readJson(req);
   const data = V.str(b.data, 'data', 'Receipt', { required: true, max: 1500000, pattern: /^[A-Za-z0-9+/]+={0,2}$/, patternMsg: 'The receipt data is not valid.' });

@@ -1283,6 +1283,13 @@
     const P = printOpts();
     if (dev.printMode === 'none') { toast('Printing is off on this device. Change it in Settings.'); return; }
     if (P.logo !== 'off') await R.logoReady();
+    // Once the owner has picked the printer on the laptop, a device still on the print window
+    // moves once to Through the laptop: the Windows print window shrinks or splits receipts.
+    const tgt = (S.data && S.data.settings.printer_target) || '';
+    if (dev.printMode === 'browser' && tgt.startsWith('printer:') && dev.autoLaptop !== tgt) {
+      dev.printMode = 'laptop'; dev.autoLaptop = tgt; saveDev();
+      toast('This device now prints through the laptop. You can change it in the print settings.');
+    }
     if (dev.printMode === 'browser') { await R.printHtml(R.canvasToHtml(canvas || R.toCanvas(rows, P), P)); return; }
     const bytes = canvas ? R.canvasToEscPos(canvas, P) : R.toPrinterBytes(rows, P);
     if (dev.printMode === 'laptop') await api('POST', '/api/print', { data: b64(bytes) }, { timeout: 60000 });
@@ -1329,8 +1336,8 @@
     const btBox = h('div');
     const redraw = () => {
       help.textContent = {
-        browser: 'Opens the print window of this laptop or phone. Choose the SK58 printer there. If the print window shows Margins or Scale, choose None and 100%. Through the laptop prints with no pages at all, so a receipt of any length comes out in one piece.',
-        laptop: 'Sends the receipt to the printer connected to the laptop. Works from the phone too. Set it up under "Printer on the laptop" in Settings.',
+        browser: 'Opens the print window of this laptop or phone. Choose the SK58 printer there. If the print window shows Margins or Scale, choose None and 100%. If the receipt comes out small or in pieces, the Windows paper size for the printer is too short: use Through the laptop instead, which prints at full width and in one piece.',
+        laptop: 'Sends the receipt straight to the printer connected to the laptop, at full width and in one piece. Works from the phone too. Pick the printer under "Printer on the laptop" in Settings (the owner does this once).',
         bluetooth: 'Connects straight to a Bluetooth (BLE) printer with Chrome. Works on the laptop. On a phone it needs a secure (https) address, so use "Through the laptop" there.',
         serial: 'For a printer that shows up as a COM or serial port (USB or paired Bluetooth). Chrome or Edge on the laptop only.',
         none: 'No printing on this device.',
@@ -1338,7 +1345,7 @@
       pageBox.replaceChildren(dev.printMode === 'browser' ? [
         h('label', null, 'Page in the print window'),
         choice('page', [['receipt', 'One page, as long as the receipt (best)'], ['printer', "Printer's paper size (portrait or landscape)"]]),
-        h('p', { class: 'small muted' }, "One page prints the whole receipt in one piece, however long it is. The print window then hides paper size and portrait/landscape because the page already fits the roll. Printer's paper size lets you choose them, but a long receipt is split over several pages if that paper is shorter than the receipt. If the receipt still comes out in pieces, open Printing preferences for the SK58 in Windows and choose its longest paper size (often 58 x 3276 mm), or print Through the laptop."),
+        h('p', { class: 'small muted' }, "One page prints the whole receipt in one piece, however long it is. The print window then hides paper size and portrait/landscape because the page already fits the roll. Printer's paper size lets you choose them, but a long receipt is split over several pages if that paper is shorter than the receipt. If the receipt comes out small or in pieces, Windows has a short paper size set for the printer. Print Through the laptop instead (best), or open Printing preferences for the SK58 in Windows and choose its longest paper size (often 58 x 3276 mm)."),
       ] : []);
       btBox.replaceChildren(dev.printMode === 'bluetooth' ? h('button', { type: 'button', class: 'btn', onclick: () => guard(() => R.bleConnect(), 'Printer connected') }, 'Connect printer') : null);
     };
@@ -2222,12 +2229,32 @@
 
       // --- laptop printer ---
       const target = h('input', { value: st.printer_target || '', placeholder: 'e.g. COM5', 'data-field': 'printer_target' });
+      const found = h('div', { class: 'chipset' }, h('span', { class: 'small muted' }, 'Looking for printers...'));
+      const pickPrinter = async (name) => {
+        const v = 'printer:' + name;
+        if (!(await guard(() => api('PUT', '/api/settings', { printer_target: v }), 'Saved'))) return;
+        target.value = v;
+        // This laptop now prints straight to that printer.
+        dev.printMode = 'laptop'; dev.autoLaptop = v; saveDev();
+        await loadBoot();
+        toast(`Receipts now go straight to ${name}. Press Test print.`, 'good');
+      };
+      const findPrinters = async () => {
+        const r = await guard(() => api('GET', '/api/printers', undefined, { timeout: 40000 }));
+        if (!r) { found.replaceChildren(); return; }
+        if (!r.windows) { found.replaceChildren(h('span', { class: 'small muted' }, 'The printer list works when the till runs on Windows.')); return; }
+        if (!r.printers.length) { found.replaceChildren(h('span', { class: 'small muted' }, 'Windows shows no printers. Plug in and switch on the SK58, then press Find printers again.')); return; }
+        found.replaceChildren(...r.printers.map((n) => h('button', { type: 'button', class: 'btn' + (target.value === 'printer:' + n ? ' on' : ''), onclick: () => pickPrinter(n) }, n)));
+      };
+      findPrinters();
       page.append(h('div', { class: 'card' },
         h('h2', null, 'Printer on the laptop'),
-        h('p', { class: 'muted' }, 'Used when a device prints "Through the laptop". The app sends raw receipt data (ESC/POS) to this printer.'),
+        h('p', { class: 'muted' }, 'Used when a device prints "Through the laptop". The app sends the receipt straight to this printer, so it prints at full width and in one piece however long it is. Windows paper size and scaling play no part.'),
+        h('label', null, 'Printers installed in Windows (tap the SK58)'), found,
+        h('div', null, h('button', { type: 'button', class: 'btn small', onclick: findPrinters }, 'Find printers')),
         h('label', null, 'Printer port or command'), target,
         h('div', { class: 'small muted', html:
-          'Bluetooth SK58 paired with the laptop, or a USB printer with a COM port: type the port, for example <b>COM5</b>. ' +
+          'Picking a printer above fills this in. Otherwise, for a Bluetooth SK58 paired with the laptop, or a USB printer with a COM port: type the port, for example <b>COM5</b>. ' +
           'Find it in Bluetooth settings, More Bluetooth settings, COM Ports (use the Outgoing port), or in Device Manager under Ports.<br>' +
           'Printer installed in Windows and shared as SK58: <b>cmd:copy /b {file} \\\\localhost\\SK58</b>' }),
         h('div', { class: 'row', style: { marginTop: '10px' } },

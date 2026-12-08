@@ -70,7 +70,7 @@ The till sends the receipt to the printer as a black-and-white picture, not as t
 The Print button on a receipt opens the print dialog. It has the receipt at real size on the paper, every print setting, and Print. Changes there are saved for that device and are the same as under Settings, Receipt printing:
 
 - How to print: Print window, Through the laptop, Bluetooth, USB / serial, or Off.
-- Page in the print window (Print window only): Printer's paper (the default) lets the print window offer paper size, portrait or landscape, margins and scale. Exact receipt length makes the page as long as the receipt, so no blank paper follows, but the print window then hides those choices.
+- Page in the print window (Print window only): One page, as long as the receipt (the default) prints the whole receipt in one piece, however many items it has. The print window then hides paper size and portrait/landscape. Printer's paper size lets the print window offer paper size, portrait or landscape, margins and scale, but a receipt longer than that paper is split over several pages.
 - Paper width: 58 mm (SK58, the default), 80 mm or 40 mm.
 - Letter size: Normal, Large (the default) or Extra large.
 - Letter weight: Regular (the default, thin clear letters like a shop receipt), Bold, or Extra bold for a pale printer.
@@ -84,7 +84,7 @@ Width test prints a frame with a mark every millimetre. All four edges of the fr
 How to connect the printer:
 
 - Through the laptop: pair the printer with the laptop in Windows Bluetooth settings. Under More Bluetooth settings, COM Ports, note the Outgoing COM port, for example COM5. Type it under Settings, Printer on the laptop, and click Test print. Any device, phone included, can then print through the laptop.
-- Print window: uses the Windows printer driver. In the print window choose the SK58, 58 mm paper, portrait, no margins and 100% scale, not "fit to page". If the driver has a darkness or density setting, turn it up.
+- Print window: uses the Windows printer driver. In the print window choose the SK58, no margins and 100% scale, not "fit to page". If a long receipt still comes out in pieces, open Printing preferences for the SK58 in Windows and choose its longest paper size (often 58 x 3276 mm). If the driver has a darkness or density setting, turn it up.
 - Bluetooth and USB / serial: Edge or Chrome on the laptop connects to the printer directly.
 
 If the print is still pale, check that the paper is thermal paper and that its coated side faces the print head. Test by scratching the paper with a fingernail: the coated side turns dark. Old or cheap rolls also print pale, and so does a printer whose battery is low.

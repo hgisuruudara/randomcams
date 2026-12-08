@@ -64,7 +64,7 @@
 
   // ---------- state ----------
   const dev = Object.assign({
-    theme: 'light', size: 'normal', printMode: 'browser', paper: '58', dots: 384, page: 'printer',
+    theme: 'light', size: 'normal', printMode: 'browser', paper: '58', dots: 384, page: 'receipt',
     printStyle: 'image', printSize: 'large', darkness: 'normal', heat: false, logo: 'large',
     autoPrint: false, cut: false, sound: true,
   }, LS.get('device', {}));
@@ -83,6 +83,9 @@
     dev.sk58 = true;
     LS.set('device', dev);
   }
+  // Long receipts split over several sheets on the printer's own paper size. Move once
+  // to one page as long as the receipt.
+  if (!dev.onePage) { dev.page = 'receipt'; dev.onePage = true; LS.set('device', dev); }
   if (!dev.logo) dev.logo = 'large';
   const S = {
     token: LS.get('token', null),
@@ -1272,7 +1275,7 @@
     const paper = R.PAPER[dev.paper] ? dev.paper : '58';
     return {
       paper, dots: Number(dev.dots) || R.PAPER[paper].dots, style: dev.printStyle, size: dev.printSize,
-      darkness: dev.darkness, heat: !!dev.heat, cut: !!dev.cut, logo: dev.logo, page: dev.page || 'printer',
+      darkness: dev.darkness, heat: !!dev.heat, cut: !!dev.cut, logo: dev.logo, page: dev.page || 'receipt',
     };
   }
   // Send a picture (canvas) or receipt rows to the printer chosen for this device.
@@ -1326,7 +1329,7 @@
     const btBox = h('div');
     const redraw = () => {
       help.textContent = {
-        browser: 'Opens the print window of this laptop or phone. Choose the SK58 printer there. With "Printer\'s paper" below, the print window also lets you choose the paper size, portrait or landscape, margins and scale: use the 58 mm paper, portrait, no margins and 100% scale.',
+        browser: 'Opens the print window of this laptop or phone. Choose the SK58 printer there. If the print window shows Margins or Scale, choose None and 100%. Through the laptop prints with no pages at all, so a receipt of any length comes out in one piece.',
         laptop: 'Sends the receipt to the printer connected to the laptop. Works from the phone too. Set it up under "Printer on the laptop" in Settings.',
         bluetooth: 'Connects straight to a Bluetooth (BLE) printer with Chrome. Works on the laptop. On a phone it needs a secure (https) address, so use "Through the laptop" there.',
         serial: 'For a printer that shows up as a COM or serial port (USB or paired Bluetooth). Chrome or Edge on the laptop only.',
@@ -1334,8 +1337,8 @@
       }[dev.printMode] || '';
       pageBox.replaceChildren(dev.printMode === 'browser' ? [
         h('label', null, 'Page in the print window'),
-        choice('page', [['printer', "Printer's paper (choose portrait or landscape)"], ['receipt', 'Exact receipt length']]),
-        h('p', { class: 'small muted' }, "Exact receipt length stops blank paper after the receipt, but the print window then hides paper size and portrait/landscape."),
+        choice('page', [['receipt', 'One page, as long as the receipt (best)'], ['printer', "Printer's paper size (portrait or landscape)"]]),
+        h('p', { class: 'small muted' }, "One page prints the whole receipt in one piece, however long it is. The print window then hides paper size and portrait/landscape because the page already fits the roll. Printer's paper size lets you choose them, but a long receipt is split over several pages if that paper is shorter than the receipt. If the receipt still comes out in pieces, open Printing preferences for the SK58 in Windows and choose its longest paper size (often 58 x 3276 mm), or print Through the laptop."),
       ] : []);
       btBox.replaceChildren(dev.printMode === 'bluetooth' ? h('button', { type: 'button', class: 'btn', onclick: () => guard(() => R.bleConnect(), 'Printer connected') }, 'Connect printer') : null);
     };

@@ -375,17 +375,19 @@
   function canvasToHtml(cv, o = {}) {
     const paper = PAPER[o.paper] || PAPER['58'];
     const mmWide = cv.width / 8;
-    // 'receipt': the page is exactly the receipt, so no blank paper follows, but the print
+    // 'receipt' (the default): the page is exactly the receipt, so no blank paper follows, but the print
     // window then hides paper size and portrait/landscape. Otherwise the print window
     // offers them and uses the printer's own paper.
-    const page = o.page === 'receipt'
-      ? `@page { size: ${paper.mm}mm ${Math.ceil(cv.height / 8 + 8)}mm; margin: 0; }`
-      : '@page { margin: 0; }';
+    // The page height has 3 mm to spare over the receipt (1 + 6 mm padding + picture), so
+    // rounding never pushes a sliver onto a second page.
+    const page = o.page === 'printer'
+      ? '@page { margin: 0; }'
+      : `@page { size: ${paper.mm}mm ${Math.ceil(cv.height / 8 + 10)}mm; margin: 0; }`;
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Receipt</title><style>
       ${page}
       html, body { margin: 0; padding: 0; background: #fff; }
       body { padding: 1mm 0 6mm; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-      img { display: block; margin: 0 auto; width: ${mmWide}mm; max-width: 100%; image-rendering: pixelated; image-rendering: crisp-edges; }
+      img { break-inside: avoid; page-break-inside: avoid; display: block; margin: 0 auto; width: ${mmWide}mm; max-width: 100%; image-rendering: pixelated; image-rendering: crisp-edges; }
     </style></head><body><img src="${cv.toDataURL('image/png')}"></body></html>`;
   }
 

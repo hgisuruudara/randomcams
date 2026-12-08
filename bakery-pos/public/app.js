@@ -66,6 +66,7 @@
   const dev = Object.assign({
     theme: 'light', size: 'normal', printMode: 'browser', paper: '58', dots: 384, page: 'receipt',
     printStyle: 'image', printSize: 'large', darkness: 'normal', heat: false, logo: 'large',
+    receiptLength: 'standard', saverLogo: 'off',
     autoPrint: false, cut: false, sound: true,
   }, LS.get('device', {}));
   // Devices set up before the print settings existed: keep their paper, print larger and darker.
@@ -1266,17 +1267,20 @@
     }));
     return s;
   }
-  function receiptRows(sale, copy) {
-    return R.build(forPrint(sale), settings(), { copy });
+  // compact: the paper saver layout, as chosen for this device.
+  function receiptRows(sale, copy, compact = dev.receiptLength === 'short') {
+    return R.build(forPrint(sale), settings(), { copy, compact });
   }
-  function receiptText(sale) { return R.toText(receiptRows(sale, false), 32); }
+  function receiptText(sale) { return R.toText(receiptRows(sale, false, false), 32); }
 
   // Print settings of this device, as the receipt code wants them.
   function printOpts() {
     const paper = R.PAPER[dev.paper] ? dev.paper : '58';
     return {
       paper, dots: Number(dev.dots) || R.PAPER[paper].dots, style: dev.printStyle, size: dev.printSize,
-      darkness: dev.darkness, heat: !!dev.heat, cut: !!dev.cut, logo: dev.logo, page: dev.page || 'receipt',
+      darkness: dev.darkness, heat: !!dev.heat, cut: !!dev.cut, page: dev.page || 'receipt',
+      // The paper saver has its own logo choice, off unless someone turns it on.
+      compact: dev.receiptLength === 'short', logo: dev.receiptLength === 'short' ? (dev.saverLogo || 'off') : dev.logo,
     };
   }
   // Send a picture (canvas) or receipt rows to the printer chosen for this device.
@@ -1427,25 +1431,43 @@
       drawLaptopBox();
       btBox.replaceChildren(dev.printMode === 'bluetooth' ? h('button', { type: 'button', class: 'btn', onclick: () => guard(() => R.bleConnect(), 'Printer connected') }, 'Connect printer') : null);
     };
+    const lengthNote = h('p', { class: 'small muted' });
     function drawPreview() {
       const P = printOpts();
       const rows = receiptRows(shown, copy);
-      if (P.style === 'text') { preview.replaceChildren(h('pre', { class: 'receipt-pre' }, R.toText(rows, R.textChars(P)))); return; }
+      if (P.style === 'text') {
+        preview.replaceChildren(h('pre', { class: 'receipt-pre' }, R.toText(rows, R.textChars(P))));
+        lengthNote.textContent = '';
+        return;
+      }
       const cv = R.toCanvas(rows, P);
       cv.style.width = (cv.width / 8) + 'mm';
       // the paper around the print, so the margins show as they come out
       const paperMm = (R.PAPER[P.paper] || R.PAPER['58']).mm;
       preview.replaceChildren(h('div', { class: 'paper', style: { width: paperMm + 'mm' } }, cv));
+      // The other layout too, so the saving shows.
+      const other = R.toCanvas(receiptRows(shown, copy, !P.compact), Object.assign({}, P, { compact: !P.compact, logo: P.compact ? dev.logo : (dev.saverLogo || 'off') }));
+      const mm = (c) => Math.round(c.height / 8);
+      lengthNote.textContent = P.compact
+        ? `This receipt prints ${mm(cv)} mm long. Standard: ${mm(other)} mm.`
+        : `This receipt prints ${mm(cv)} mm long. Paper saver: ${mm(other)} mm.`;
     }
+    const logoBox = h('div');
+    const drawLogoChoice = () => logoBox.replaceChildren(dev.receiptLength === 'short'
+      ? choice('saverLogo', [['small', 'Small'], ['off', 'Off']], drawPreview)
+      : choice('logo', [['large', 'Large'], ['small', 'Small'], ['off', 'Off']], drawPreview));
+    drawLogoChoice();
     redraw();
     wrap.append(
       h('label', null, 'How to print'),
       modeChips = choice('printMode', [['laptop', 'Straight to the printer (best)'], ['browser', 'Print window'], ['bluetooth', 'Bluetooth'], ['serial', 'USB / serial'], ['none', 'Off']], () => { redraw(); drawPreview(); }),
       help, laptopBox, pageBox,
       h('label', null, 'Paper width'), choice('paper', [['58', '58 mm (SK58)'], ['80', '80 mm'], ['40', '40 mm']], () => { dev.dots = R.PAPER[dev.paper].dots; dots.value = dev.dots; saveDev(); drawPreview(); }),
+      h('label', null, 'Receipt length'), choice('receiptLength', [['standard', 'Standard'], ['short', 'Paper saver']], () => { drawLogoChoice(); drawPreview(); }),
+      h('p', { class: 'small muted' }, 'Paper saver prints the same order on fewer, tighter lines: the shop details on one line, a smaller order number, no blank lines, and no logo unless you turn it on below. A short order takes about a third of the paper. The preview below shows both lengths.'),
       h('label', null, 'Letter size'), choice('printSize', [['normal', 'Normal'], ['large', 'Large'], ['xlarge', 'Extra large']], drawPreview),
       h('label', null, 'Letter weight'), choice('darkness', [['normal', 'Regular'], ['dark', 'Bold'], ['darkest', 'Extra bold']], drawPreview),
-      h('label', null, 'Logo at the top'), choice('logo', [['large', 'Large'], ['small', 'Small'], ['off', 'Off']], drawPreview),
+      h('label', null, 'Logo at the top'), logoBox,
       h('label', null, 'Print as'), choice('printStyle', [['image', 'Sharp picture (best)'], ['text', 'Printer letters (older printers)']], drawPreview),
       h('details', null, h('summary', null, 'Advanced'),
         h('label', null, 'Print width in dots (8 dots = 1 mm). 58 mm paper: 384 (48 mm). 80 mm: 576. 40 mm: 312.'), dots,
@@ -1456,7 +1478,7 @@
         h('button', { type: 'button', class: 'btn', onclick: () => printSale(sampleSale()) }, 'Test print'),
         h('button', { type: 'button', class: 'btn', onclick: () => guard(() => sendToPrinter({ canvas: R.widthTestCanvas(printOpts()) })) }, 'Width test'),
         btBox),
-      h('label', null, 'Preview at real size, on the paper'), preview);
+      h('label', null, 'Preview at real size, on the paper'), lengthNote, preview);
     drawPreview();
     R.logoReady().then(() => { if (document.body.contains(preview)) drawPreview(); });
     return wrap;

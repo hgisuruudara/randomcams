@@ -47,46 +47,68 @@
   // Rows do not depend on the paper width; each output wraps them itself.
   // rule | blank | big {text} | center {text, size, bold} | text {text, indent, bold}
   // lr {left, right, bold, indent, split}: text on the left, amount on the right
+  // opts.compact: the paper saver layout. The same facts on fewer, tighter lines: no
+  // welcome line, the shop details on one line, the order number smaller, the receipt
+  // number and date on one line, no "Served by" or column heads, Subtotal only with a
+  // discount, VAT on one line per rate, and no blank lines.
   function build(sale, settings, opts = {}) {
-    const cur = settings.currency || '$';
     const m = (c) => C.formatMoney(c, '');
     const taxName = settings.tax_name || 'VAT';
     // VAT lines only when the owner turned VAT on and the sale has some.
     const showTax = settings.vat_on === '1' && (sale.tax_total || 0) > 0;
+    const compact = !!opts.compact;
     const rows = [];
     const push = (kind, extra) => rows.push(Object.assign({ kind }, extra || {}));
+    const orderNo = String(sale.order_no == null ? '?' : sale.order_no);
 
-    push('rule');
-    push('center', { text: 'Your order number is', size: 2 });
-    push('big', { text: String(sale.order_no == null ? '?' : sale.order_no) });
-    if (sale.customer_name) push('center', { text: sale.customer_name, size: 2, bold: true });
-    push('rule');
-    push('center', { text: 'Welcome to ' + (settings.shop_name || '') });
-    if (settings.shop_address) push('center', { text: settings.shop_address });
-    if (settings.shop_phone) push('center', { text: 'Phone: ' + settings.shop_phone });
-    if (settings.shop_email) push('center', { text: 'Email: ' + settings.shop_email });
-    if (settings.tax_id) push('center', { text: (settings.tax_id_label || 'Business ID') + ': ' + settings.tax_id });
-    push('center', { text: sale.refunded ? 'REFUND RECEIPT' : 'RECEIPT' });
-    if (opts.copy) push('center', { text: '** COPY **', bold: true });
-    push('blank');
-
-    push('lr', { left: `ORD #${sale.invoice_no || 'NEW'} -REG #${sale.reg_no || 1}-`, right: fmtDate(sale.created_at), split: true });
-    if (sale.staff_name) push('text', { text: 'Served by: ' + sale.staff_name });
-    push('lr', { left: 'QTY ITEM', right: 'TOTAL' });
-
-    for (const l of sale.lines) {
-      push('lr', { left: `${l.qty} ${l.name}`, right: l.free ? 'FREE' : m(l.qty * l.unit_price), lead: 1, indent: 2 });
-      for (const a of l.addons || []) push('text', { text: `+ ${a.name}${a.price ? ' ' + m(a.price) : ''}`, indent: 3 });
-      if (l.kind === 'deal' && l.component_names && l.component_names.length) push('text', { text: l.component_names.join(', '), indent: 3 });
-      if (l.note) push('text', { text: '* ' + l.note, indent: 3 });
+    if (compact) {
+      push('center', { text: settings.shop_name || '', bold: true });
+      const contact = [settings.shop_address, settings.shop_phone, settings.shop_email].filter(Boolean).join(', ');
+      if (contact) push('center', { text: contact });
+      if (settings.tax_id) push('center', { text: (settings.tax_id_label || 'Business ID') + ': ' + settings.tax_id });
+      push('rule');
+      push('big', { text: 'ORDER ' + orderNo });
+      if (sale.customer_name) push('center', { text: sale.customer_name, bold: true });
+      if (opts.copy) push('center', { text: '** COPY **', bold: true });
+      const reg = sale.reg_no && Number(sale.reg_no) !== 1 ? ` REG ${sale.reg_no}` : '';
+      push('lr', { left: `${sale.refunded ? 'REFUND ' : ''}RECEIPT ${sale.invoice_no || 'NEW'}${reg}`, right: fmtDate(sale.created_at), split: true });
+      push('rule');
+    } else {
+      push('rule');
+      push('center', { text: 'Your order number is', size: 2 });
+      push('big', { text: orderNo });
+      if (sale.customer_name) push('center', { text: sale.customer_name, size: 2, bold: true });
+      push('rule');
+      push('center', { text: 'Welcome to ' + (settings.shop_name || '') });
+      if (settings.shop_address) push('center', { text: settings.shop_address });
+      if (settings.shop_phone) push('center', { text: 'Phone: ' + settings.shop_phone });
+      if (settings.shop_email) push('center', { text: 'Email: ' + settings.shop_email });
+      if (settings.tax_id) push('center', { text: (settings.tax_id_label || 'Business ID') + ': ' + settings.tax_id });
+      push('center', { text: sale.refunded ? 'REFUND RECEIPT' : 'RECEIPT' });
+      if (opts.copy) push('center', { text: '** COPY **', bold: true });
+      push('blank');
+      push('lr', { left: `ORD #${sale.invoice_no || 'NEW'} -REG #${sale.reg_no || 1}-`, right: fmtDate(sale.created_at), split: true });
+      if (sale.staff_name) push('text', { text: 'Served by: ' + sale.staff_name });
+      push('lr', { left: 'QTY ITEM', right: 'TOTAL' });
     }
-    push('blank');
-    push('lr', { left: 'Subtotal', right: m(sale.subtotal) });
+
+    // Item lines. In the paper saver the quantity starts at the edge, and add-ons and notes
+    // line up under the item name.
+    const sub = compact ? 2 : 3;
+    for (const l of sale.lines) {
+      push('lr', { left: `${l.qty} ${l.name}`, right: l.free ? 'FREE' : m(l.qty * l.unit_price), lead: compact ? 0 : 1, indent: 2 });
+      for (const a of l.addons || []) push('text', { text: `+ ${a.name}${a.price ? ' ' + m(a.price) : ''}`, indent: sub });
+      if (l.kind === 'deal' && l.component_names && l.component_names.length) push('text', { text: l.component_names.join(', '), indent: sub });
+      if (l.note) push('text', { text: '* ' + l.note, indent: sub });
+    }
+    push(compact ? 'rule' : 'blank');
+    if (!compact || sale.discount_amount) push('lr', { left: 'Subtotal', right: m(sale.subtotal) });
     if (sale.discount_amount) {
       const label = 'Discount' + (sale.discount_type === 'percent' ? ` ${sale.discount_value}%` : '') + (sale.discount_note ? ` (${sale.discount_note})` : '');
       push('lr', { left: label, right: '-' + m(sale.discount_amount) });
     }
-    push('lr', { left: (settings.total_label || 'Total') + (showTax ? ` (incl ${taxName})` : ''), right: m(sale.total) });
+    // The paper saver says "VAT 14% included" on its own line, so the total line stays short.
+    push('lr', { left: (settings.total_label || 'Total') + (showTax && !compact ? ` (incl ${taxName})` : ''), right: m(sale.total) });
     const method = (sale.payment_method || '').toUpperCase();
     if (sale.payment_method === 'cash' && sale.tendered != null) {
       push('lr', { left: 'CASH', right: m(sale.tendered) });
@@ -95,7 +117,10 @@
       push('lr', { left: method === 'MOBILE' ? 'MOBILE PAY' : method === 'CARD' ? 'CARD' : method, right: m(sale.total) });
     }
     const taxes = (sale.taxes || []).filter((t) => t.gross);
-    if (showTax) {
+    if (showTax && compact) {
+      // One line per VAT rate, for example "VAT 14% included   0.98".
+      for (const t of taxes) if (t.rate) push('lr', { left: `${taxName} ${t.rate}% included`, right: m(t.tax) });
+    } else if (showTax) {
       push('blank');
       const one = taxes.length === 1 ? ` ${taxes[0].rate}%` : '';
       push('lr', { left: `TOTAL INCLUDES ${taxName}${one} OF`, right: m(sale.tax_total) });
@@ -107,12 +132,12 @@
       }
     }
     if (sale.refunded) {
-      push('blank');
+      if (!compact) push('blank');
       push('center', { text: '*** REFUNDED ***', bold: true });
       if (sale.refund_reason) push('center', { text: sale.refund_reason });
     }
     if (settings.receipt_footer) {
-      push('blank');
+      if (!compact) push('blank');
       push('center', { text: settings.receipt_footer });
     }
     return rows;
@@ -182,6 +207,7 @@
   function toCanvas(rows, o) {
     const W = o.dots || 384;
     const [cw, ch] = CELL[o.size] || CELL.large;
+    const tight = !!o.compact; // paper saver: less space round lines, a smaller order number
     const heavy = o.darkness !== 'normal';              // bold letters
     const stroke = o.darkness === 'darkest' ? 0.5 : 0; // Darkest also thickens each stroke a little
     const side = 4;
@@ -194,24 +220,26 @@
     const squeeze = (px, bold, cell) => { mc.font = font(px, bold); return cell / mc.measureText('M').width; };
 
     const ops = [];
-    let y = 6;
+    let y = tight ? 2 : 6;
     const logoShare = LOGO_SIZE[o.logo];
     if (logoShare && logoImg) {
       const lw = Math.round(Math.min(inner, 248) * logoShare); // about 31 mm at most
       const lh = Math.round(lw * logoImg.naturalHeight / logoImg.naturalWidth);
       ops.push({ logo: true, x: Math.round((W - lw) / 2), y, w: lw, h: lh });
-      y += lh + 10;
+      y += lh + (tight ? 6 : 10);
     }
-    const gapY = Math.round(ch * 0.35); // clear space under each line
+    const gapY = Math.round(ch * (tight ? 0.12 : 0.35)); // clear space under each line
+    const bigX = tight ? 2 : 3; // the order number: 3 times the letter size, 2 in the paper saver
     for (const l of textLines(rows, cols)) {
       if (/^-+$/.test(l.t) && l.t.length === cols && !l.big) { // a rule: dashes across the paper
+        if (tight) { ops.push({ dash: true, y: y + 4 }); y += 14; continue; }
         ops.push({ dash: true, y: y + Math.round(ch / 2) - 1 });
         y += ch + gapY;
         continue;
       }
-      if (!l.t.trim()) { y += Math.round(ch * 0.7); continue; }
+      if (!l.t.trim()) { y += Math.round(ch * (tight ? 0.3 : 0.7)); continue; }
       let px = ch, cell = cw;
-      if (l.big) { px = ch * 3; cell = cw * 3; }
+      if (l.big) { px = ch * bigX; cell = cw * bigX; }
       else if (l.tall) { px = Math.round(ch * 1.3); cell = Math.round(cw * 1.3); }
       const text = l.big || l.tall ? l.t.trim() : l.t;
       // Bigger lines shrink only if they would not fit across the paper.
@@ -221,7 +249,7 @@
       ops.push({ t: text, px, cell, bold: l.bold || l.big, x, y });
       y += px + gapY;
     }
-    const H = Math.ceil(y + 12);
+    const H = Math.ceil(y + (tight ? 4 : 12));
     const cv = document.createElement('canvas');
     cv.width = W;
     cv.height = H;
@@ -362,7 +390,7 @@
     if (o.heat) b.push(...heatCommands(o.darkness));
     for (const l of textLines(rows, W)) {
       b.push(ESC, 0x61, l.align === 'c' ? 1 : 0);
-      if (l.big) b.push(GS, 0x21, W >= 24 ? 0x33 : 0x22);
+      if (l.big) b.push(GS, 0x21, o.compact ? 0x11 : W >= 24 ? 0x33 : 0x22);
       else b.push(GS, 0x21, l.tall && size === 0 ? 0x01 : size);
       b.push(...encode(l.t), 0x0a);
     }

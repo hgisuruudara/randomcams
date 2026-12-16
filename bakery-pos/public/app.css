@@ -225,6 +225,8 @@ td.r, th.r { text-align: right; }
 .warnbox { background: var(--warn-soft); color: var(--warn); border: var(--border-w) solid var(--warn); padding: 10px 12px; border-radius: var(--radius); margin: 10px 0; }
 .badbox { background: var(--bad-soft); color: var(--bad); border: var(--border-w) solid var(--bad); padding: 10px 12px; border-radius: var(--radius); margin: 10px 0; }
 .goodbox { background: var(--good-soft); color: var(--good); border: var(--border-w) solid var(--good); padding: 10px 12px; border-radius: var(--radius); margin: 10px 0; }
+.warnbox.stale-line { margin: 8px 12px 0; padding: 6px 10px; font-size: .92em; }
+.linkbtn { background: none; border: 0; padding: 0; color: inherit; font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
 video.scan { width: 100%; border-radius: var(--radius); background: #000; max-height: 50vh; }
 
 @media print { .shell, #modal-root, #toast-root { display: none; } }

@@ -55,10 +55,20 @@
     const d = new Date(ymd + 'T12:00:00');
     return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
   }
+  // The open selling day, if it was opened on an earlier date and never closed.
+  // Its sales, cash count and order numbers then run on across several dates.
+  function staleDay(day = S.data && S.data.day) {
+    return day && !day.closed_at && day.business_date < localDate() ? day : null;
+  }
+  function staleDayBox(day, { goTo = true } = {}) {
+    return h('div', { class: 'warnbox stale-day' },
+      `The selling day from ${niceDate(day.business_date)} is still open. Sales made since then went into it, so its cash count and order numbers run on. Close it under Day when you count the cash, and the next sale starts a new day.`,
+      goTo ? h('div', { style: { marginTop: '8px' } }, h('button', { class: 'btn small', onclick: () => show('day') }, 'Go to Day')) : null);
+  }
   function minsSince(iso) { return Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000)); }
   function b64(bytes) { let s = ''; for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]); return btoa(s); }
   const money = (c) => C.formatMoney(c, cur());
-  const cur = () => (S.data && S.data.settings && S.data.settings.currency) || '$';
+  const cur = () => (S.data && S.data.settings && S.data.settings.currency) || '€';
   const moneyInput = (cents) => (cents == null || cents === '' ? '' : (cents / 100).toFixed(2));
   const J = (s, d) => { try { return JSON.parse(s); } catch (_) { return d; } };
 
@@ -123,6 +133,8 @@
   function allergenList() { return J(settings().allergens, []); }
   function vatOn() { return settings().vat_on === '1'; }
   function defaultRate() { return vatOn() ? Number(settings().default_tax_rate) || 0 : 0; }
+  // The fee added to a card payment, in cents. 0 when the owner has it switched off.
+  function cardFee() { return settings().card_fee_on === '1' ? Math.max(0, Number(settings().card_fee) || 0) : 0; }
   function lineRate(r) { return !vatOn() ? 0 : r == null ? defaultRate() : r; }
   function isOwner() { return S.data && S.data.me && S.data.me.role === 'owner'; }
   function itemById(id) { return (S.data.items || []).find((i) => i.id === id); }
@@ -976,6 +988,7 @@
             h('span', null, 'Discount' + (S.cart.discount.type === 'percent' ? ` ${S.cart.discount.value}%` : '') + (S.cart.discount.note ? ` (${S.cart.discount.note})` : '')),
             h('span', { class: 'num' }, '-' + money(t.discountAmount))) : null,
           h('div', { class: 'totrow grand' }, h('span', null, 'Total'), h('span', { class: 'num' }, money(t.total))),
+          cardFee() && hasLines ? h('div', { class: 'small muted card-fee-hint', style: { textAlign: 'right' } }, `By card ${money(t.total + cardFee())}, with the ${money(cardFee())} card fee`) : null,
           h('div', { class: 'cart-actions' },
             h('button', { class: 'btn', disabled: !hasLines, onclick: undoLast }, 'Undo'),
             h('button', { class: 'btn', disabled: !hasLines, onclick: discountDialog }, 'Discount'),
@@ -1000,11 +1013,18 @@
       if (sheet) { sheet.box.replaceChildren(cartPanel(true, sheet.close)); }
     }
 
-    orderUi = { drawCats, drawTiles, drawCart };
+    const staleEl = h('div');
+    function drawStale() {
+      const day = staleDay();
+      staleEl.replaceChildren(...(day ? [h('div', { class: 'warnbox stale-line' },
+        `The selling day from ${niceDate(day.business_date)} is still open. `,
+        h('button', { class: 'linkbtn', onclick: () => show('day') }, 'Close it under Day'))] : []));
+    }
+    orderUi = { drawCats: () => { drawStale(); drawCats(); }, drawTiles, drawCart };
     root.append(h('div', { class: 'pos' },
-      h('section', { class: 'pos-products' }, h('div', { class: 'pos-tools' }, search, cats), tiles, bar),
+      h('section', { class: 'pos-products' }, staleEl, h('div', { class: 'pos-tools' }, search, cats), tiles, bar),
       cartBox));
-    drawCats(); drawTiles(); drawCart();
+    drawStale(); drawCats(); drawTiles(); drawCart();
     if (!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches)) search.focus();
   }
 
@@ -1142,7 +1162,7 @@
         h('div', { class: 'grid2', style: { marginTop: '12px' } },
           h('button', { class: 'btn big', onclick: () => { S.cart.discount = null; cartChanged(); close(); } }, 'No discount'),
           h('button', { class: 'btn big primary', onclick: () => {
-            const v = type === 'amount' ? C.parseMoney(val.value) : Number(val.value);
+            const v = type === 'amount' ? C.parseMoney(val.value) : C.parseNumber(val.value);
             if (!(v > 0)) { toast('Enter a value', 'bad'); return; }
             if (type === 'percent' && v > 100) { toast('Percent must be 100 or less', 'bad'); return; }
             S.cart.discount = { type, value: v, note: note.value.trim() };
@@ -1165,8 +1185,14 @@
   function payDialog() {
     if (!S.cart.lines.length) return;
     const t = totals();
+    // The card fee as it is when the payment starts, so the screen, the card reader
+    // and the receipt all show the same amount.
+    const fee = cardFee();
     let method = 'cash';
+    const due = () => (method === 'card' ? t.total + fee : t.total);
     modal((box, close) => {
+      const big = h('div', { class: 'paybig num' });
+      const feeNote = h('div');
       const tendered = h('input', { inputmode: 'decimal', placeholder: 'Cash received' });
       const changeBox = h('div');
       const cashPart = h('div');
@@ -1180,8 +1206,11 @@
         done.disabled = method === 'cash' && tendered.value !== '' && !(got >= t.total);
       };
       const drawMethods = () => {
-        methodsBox.replaceChildren(...[['cash', 'Cash'], ['card', 'Card'], ['mobile', 'Mobile pay']].map(([k, l]) =>
+        methodsBox.replaceChildren(...[['cash', 'Cash'], ['card', fee ? `Card +${money(fee)}` : 'Card'], ['mobile', 'Mobile pay']].map(([k, l]) =>
           h('button', { class: 'btn big' + (method === k ? ' on' : ''), onclick: () => { method = k; drawMethods(); } }, l)));
+        big.textContent = money(due());
+        feeNote.replaceChildren(...(method === 'card' && fee
+          ? [h('div', { class: 'muted fee-note', style: { textAlign: 'center', marginTop: '-6px', marginBottom: '8px' } }, `${money(t.total)} and a ${money(fee)} card fee`)] : []));
         if (method === 'cash') {
           cashPart.replaceChildren(h('label', null, 'Cash received'), tendered,
             h('div', { class: 'notes' }, noteButtons(t.total).map((v) => h('button', { class: 'btn', onclick: () => { tendered.value = moneyInput(v); drawChange(); } }, v === t.total ? 'Exact' : money(v)))),
@@ -1190,7 +1219,7 @@
           done.textContent = 'Done, cash taken';
         } else {
           cashPart.replaceChildren(h('div', { class: 'warnbox' }, method === 'card'
-            ? `Take ${money(t.total)} on your card reader. Tap Done when it is approved.`
+            ? `Take ${money(due())} on your card reader${fee ? `, including the ${money(fee)} card fee` : ''}. Tap Done when it is approved.`
             : `Take ${money(t.total)} by mobile payment. Tap Done when it has arrived.`));
           done.disabled = false;
           done.textContent = 'Done, payment approved';
@@ -1200,15 +1229,15 @@
       done.onclick = async () => {
         done.disabled = true;
         const got = method === 'cash' && tendered.value !== '' ? C.parseMoney(tendered.value) : null;
-        const ok = await completeSale(method, got);
+        const ok = await completeSale(method, got, method === 'card' ? fee : 0);
         if (ok) close(); else done.disabled = false;
       };
-      box.append(head('Payment', close), h('div', { class: 'paybig num' }, money(t.total)), methodsBox, cashPart, done);
+      box.append(head('Payment', close), big, feeNote, methodsBox, cashPart, done);
       drawMethods();
     });
   }
 
-  async function completeSale(method, tendered) {
+  async function completeSale(method, tendered, fee = 0) {
     const t = totals();
     const body = {
       id: newId(),
@@ -1218,6 +1247,7 @@
       customer_name: S.cart.customer.trim(),
       payment_method: method,
       tendered: method === 'cash' ? (tendered == null ? t.total : tendered) : null,
+      card_fee: method === 'card' ? fee : 0,
       created_at: new Date().toISOString(),
     };
     S.myRecent.add(body.id);
@@ -1246,13 +1276,13 @@
     return true;
   }
   function localSale(body) {
-    const t = C.computeTotals(body.lines, body.discount);
+    const t = C.computeTotals(body.lines, body.discount, body.card_fee);
     return {
       id: body.id, pending: true, order_no: null, order_label: body.order_label, invoice_no: null,
       created_at: body.created_at, staff_name: S.data.me.name, reg_no: S.data.device.reg_no, customer_name: body.customer_name,
       subtotal: t.subtotal, discount_type: body.discount ? body.discount.type : null, discount_value: body.discount ? body.discount.value : null,
       discount_amount: t.discountAmount, discount_note: body.discount ? body.discount.note : null, total: t.total, tax_total: t.taxTotal,
-      taxes: t.taxes, payment_method: body.payment_method, tendered: body.tendered,
+      taxes: t.taxes, payment_method: body.payment_method, tendered: body.tendered, card_fee: t.fee,
       change_given: body.tendered != null ? Math.max(0, body.tendered - t.total) : null,
       status: 'open', refunded: false, lines: body.lines.map((l) => ({ ...l })),
     };
@@ -1704,6 +1734,7 @@
     date.addEventListener('change', load);
     find.addEventListener('input', draw);
     page.append(h('div', { class: 'row', style: { marginBottom: '12px' } }, h('h2', { class: 'grow', style: { margin: 0 } }, 'Sales'), date, find),
+      staleDay() ? staleDayBox(staleDay()) : null,
       S.failed.length ? h('div', { class: 'badbox' }, `${S.failed.length} sale(s) taken offline were refused by the laptop. `,
         h('button', { class: 'btn small', onclick: showFailed }, 'Show')) : null,
       list);
@@ -1754,6 +1785,7 @@
         statBox('Mobile pay', money(sum.by_method.mobile), `${sum.count_by_method.mobile || 0} sales`),
         statBox('Refunds', money(sum.refund_total), `${sum.refunds} refunded`),
         statBox('Discounts given', money(sum.discounts)),
+        sum.card_fees ? statBox('Card fees', money(sum.card_fees), `on ${sum.card_fee_count} card sales, in the card total`) : null,
         expected != null ? statBox('Cash that should be in the box', money(expected), 'float + cash sales') : null),
     ];
   }
@@ -1800,9 +1832,12 @@
         try { r = await api('GET', '/api/day'); } catch (e) { body.append(h('div', { class: 'badbox' }, e.message)); return; }
         if (!r) { body.append(h('p', { class: 'muted' }, 'No sales yet. The day starts with the first sale.')); return; }
         const ev = r.event;
+        const stale = staleDay(r.day);
         body.append(
-          h('h2', null, (r.day.closed_at ? 'Last selling day: ' : 'Today: ') + niceDate(r.day.business_date) + (ev ? ' · ' + ev.name : '')),
-          r.day.closed_at ? h('div', { class: 'warnbox' }, 'This day is closed. A new day starts with the next sale.') : h('p', { class: 'muted small' }, 'Updates live with each sale.'),
+          h('h2', null, (r.day.closed_at ? 'Last selling day: ' : stale ? 'Open selling day: ' : 'Today: ') + niceDate(r.day.business_date) + (ev ? ' · ' + ev.name : '')),
+          r.day.closed_at ? h('div', { class: 'warnbox' }, 'This day is closed. A new day starts with the next sale.')
+            : stale ? staleDayBox(stale) : h('p', { class: 'muted small' }, 'Updates live with each sale.'),
+          stale ? h('p', { class: 'muted small' }, 'For the sales of one date, use Weekly & monthly and pick that date.') : null,
           ...summaryBlock(r.summary, r.expected_cash),
           h('div', { class: 'section-title' }, h('h3', null, 'Best sellers')), bestTable(r.summary.best),
           h('div', { class: 'section-title' }, h('h3', null, 'Tax')), taxTable(r.summary.taxes));
@@ -1953,6 +1988,7 @@
           h('div', { class: 'card' },
             h('h2', null, 'Selling day ' + niceDate(d.business_date)),
             h('p', { class: 'muted' }, `Opened ${timeOf(d.opened_at)} by ${d.opened_by || ''}. Next order number: ${d.next_order_no}.`),
+            staleDay(d) ? staleDayBox(d, { goTo: false }) : null,
             h('div', { class: 'grid2' },
               h('div', null, h('label', null, 'Event or location'), h('div', { class: 'row' }, h('div', { class: 'grow' }, ev), h('button', { class: 'btn', onclick: () => editEvent() }, 'New'))),
               h('div', null, h('label', null, 'Cash float at the start'), float))),
@@ -2000,7 +2036,9 @@
     modal((box, close) => {
       const d = rep.day;
       const left = d.leftovers || [];
+      const span = rep.first_sale_date && rep.last_sale_date && rep.first_sale_date !== rep.last_sale_date;
       box.append(head('Day report ' + niceDate(d.business_date), close),
+        span ? h('p', { class: 'muted' }, `This day was open from ${niceDate(rep.first_sale_date)} to ${niceDate(rep.last_sale_date)}, and the report covers the sales of all those dates.`) : null,
         rep.event ? h('p', null, 'Event: ', h('b', null, rep.event.name)) : null,
         backup ? (backup.error ? h('div', { class: 'badbox' }, 'Backup failed: ' + backup.error) : h('div', { class: backup.warning ? 'warnbox' : 'goodbox' }, backup.warning || 'Backup saved: ' + backup.file)) : null,
         ...summaryBlock(rep.summary),
@@ -2158,7 +2196,7 @@
             const p = C.parseMoney(price.value);
             if (!name.value.trim()) { toast('Enter a name', 'bad'); return; }
             if (!(p >= 0)) { toast('Enter a price', 'bad'); return; }
-            const body = { name: name.value, price: p, category: cat.value, barcode: code.value, tax_rate: rate.value === '' ? null : Number(rate.value),
+            const body = { name: name.value, price: p, category: cat.value, barcode: code.value, tax_rate: rate.value.trim() === '' ? null : C.parseNumber(rate.value),
               allergens, track_stock: track.checked, low_stock: Number(low.value) || 0, sold_out: soldOut.checked };
             if (!item || Number(stock.value) !== item.stock) body.stock = Number(stock.value) || 0;
             const saved = await guard(() => api(item ? 'PUT' : 'POST', '/api/items' + (item ? '/' + item.id : ''), body));
@@ -2220,7 +2258,7 @@
             if (await guard(() => api('DELETE', '/api/deals/' + x.id), 'Deleted')) close();
           } }, 'Delete') : h('button', { class: 'btn big', onclick: close }, 'Cancel'),
           h('button', { class: 'btn big primary', onclick: async () => {
-            if (await guard(() => api('POST', '/api/deals' + (x.id ? '/' + x.id : ''), { name: name.value, price: C.parseMoney(price.value), item_ids: pick.get(), tax_rate: rate.value === '' ? null : Number(rate.value), sold_out: x.sold_out }), 'Saved')) close();
+            if (await guard(() => api('POST', '/api/deals' + (x.id ? '/' + x.id : ''), { name: name.value, price: C.parseMoney(price.value), item_ids: pick.get(), tax_rate: rate.value.trim() === '' ? null : C.parseNumber(rate.value), sold_out: x.sold_out }), 'Saved')) close();
           } }, 'Save')));
     }, { cls: 'wide' });
   }
@@ -2320,12 +2358,29 @@
         h('button', { class: 'btn primary', onclick: async () => {
           const body = {};
           for (const k of Object.keys(f)) body[k] = f[k].value.trim();
+          // 25,5 typed on a Finnish keyboard is 25.5
+          if (Number.isFinite(C.parseNumber(body.default_tax_rate))) body.default_tax_rate = String(C.parseNumber(body.default_tax_rate));
           body.vat_on = vatBox.checked ? '1' : '0';
           if (vatBox.checked && !(Number(body.default_tax_rate) > 0)) { markField('default_tax_rate'); toast('Enter the VAT percentage, for example 14.', 'bad'); return; }
           body.categories = JSON.stringify(catsIn.value.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean));
           body.allergens = JSON.stringify(algIn.value.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean));
           if (await guard(() => api('PUT', '/api/settings', body), 'Saved')) await loadBoot();
         } }, 'Save shop details')));
+
+      // --- card payment fee ---
+      const feeOn = h('input', { type: 'checkbox', checked: st.card_fee_on === '1', 'data-field': 'card_fee_on' });
+      const feeAmt = h('input', { inputmode: 'decimal', value: moneyInput(st.card_fee == null || st.card_fee === '' ? 10 : Number(st.card_fee)), placeholder: '0.10', 'data-field': 'card_fee', style: { maxWidth: '160px' } });
+      page.append(h('div', { class: 'card' },
+        h('h2', null, 'Card payments'),
+        h('label', { class: 'check' }, feeOn, 'Add a card fee to each card payment'),
+        h('label', null, 'Card fee'), feeAmt,
+        h('p', { class: 'small muted' }, 'When this is ticked, a card payment costs the order total plus this fee. The payment screen shows the fee before you charge, the receipt prints it on its own line, and the reports show the card fees taken. Cash and mobile pay have no fee. Check with your card payment provider first: EU rules (the Payment Services Directive) do not allow an extra charge for paying with most consumer debit and credit cards.'),
+        h('button', { class: 'btn primary', onclick: async () => {
+          const c = C.parseMoney(feeAmt.value);
+          if (!Number.isInteger(c) || c < 0 || c > 500) { markField('card_fee'); toast('Enter the card fee, for example 0.10. It can be at most 5.00.', 'bad'); return; }
+          if (feeOn.checked && !c) { markField('card_fee'); toast('Enter the card fee, for example 0.10, or untick the box.', 'bad'); return; }
+          if (await guard(() => api('PUT', '/api/settings', { card_fee_on: feeOn.checked ? '1' : '0', card_fee: c }), feeOn.checked ? `Card fee ${money(c)} is on` : 'Card fee is off')) await loadBoot();
+        } }, 'Save card fee')));
 
       // --- laptop printer ---
       const target = h('input', { value: st.printer_target || '', placeholder: 'e.g. COM5', 'data-field': 'printer_target' });

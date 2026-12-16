@@ -101,7 +101,9 @@ const DEFAULT_SETTINGS = {
   tax_name: 'VAT',
   default_tax_rate: '0',
   vat_on: '0', // add VAT to sales and print it on the receipt
-  currency: '$',
+  card_fee_on: '0', // add card_fee to the total of card payments
+  card_fee: '10', // cents
+  currency: '€',
   receipt_footer: 'Thank you! Please come again.',
   total_label: 'Take-Out Total',
   categories: JSON.stringify(['food', 'drinks', 'extras']),
@@ -143,6 +145,12 @@ function migrate(db) {
     db.prepare("UPDATE settings SET value = 'Business ID' WHERE key = 'tax_id_label' AND value = 'ABN'").run();
     db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES ('vat_setup', '1')").run();
   }
+  // Older tills showed prices with a $ sign. This shop takes euros. Done once,
+  // so an owner who sets another sign in Settings keeps it.
+  if (!db.prepare("SELECT 1 FROM settings WHERE key = 'eur_setup'").get()) {
+    db.prepare("UPDATE settings SET value = '€' WHERE key = 'currency' AND value = '$'").run();
+    db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES ('eur_setup', '1')").run();
+  }
   // Accounts: each person signs in with a username and password.
   addColumn(db, 'staff', 'username', 'TEXT');
   addColumn(db, 'staff', 'email', 'TEXT');
@@ -163,6 +171,10 @@ function migrate(db) {
   addColumn(db, 'devices', 'trusted_by', 'TEXT');
   addColumn(db, 'sessions', 'kind', "TEXT NOT NULL DEFAULT 'pin'");
   addColumn(db, 'sessions', 'ip', 'TEXT');
+  // The card payment fee added to a card sale, in cents (0 when there was none).
+  addColumn(db, 'sales', 'card_fee', 'INTEGER NOT NULL DEFAULT 0');
+  // The Sales page and the reports find sales by the time they were made.
+  db.exec('CREATE INDEX IF NOT EXISTS idx_sales_created ON sales(created_at)');
   // Code that new staff type to sign up to this shop.
   db.prepare("INSERT OR IGNORE INTO settings(key, value) VALUES ('join_code', ?)").run(String(crypto.randomInt(100000, 1000000)));
 }

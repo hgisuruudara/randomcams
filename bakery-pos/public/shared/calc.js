@@ -11,7 +11,10 @@
   }
 
   // discount: { type: 'amount' (value in cents) | 'percent' (value 0-100) | null, value, note }
-  function computeTotals(lines, discount) {
+  // fee: a fixed amount added after the discount, the card payment fee (cents). The tax
+  // figures share it across the tax rates of the order in proportion to each rate's
+  // amount, the same way as the discount.
+  function computeTotals(lines, discount, fee) {
     const subtotal = lines.reduce((s, l) => s + lineTotal(l), 0);
     let discountAmount = 0;
     if (discount && discount.type === 'amount') {
@@ -21,7 +24,9 @@
       discountAmount = Math.round((subtotal * pct) / 100);
     }
     discountAmount = Math.max(0, Math.min(discountAmount, subtotal));
-    const total = subtotal - discountAmount;
+    const cardFee = Math.max(0, Math.round(Number(fee) || 0));
+    const itemsTotal = subtotal - discountAmount;
+    const total = itemsTotal + cardFee;
 
     // Gross per tax rate, then share the order discount across rates
     // in proportion to their gross, so the tax figures stay correct.
@@ -33,21 +38,29 @@
     const rates = [...byRate.keys()].sort((a, b) => b - a);
     const taxes = [];
     let allocated = 0;
-    rates.forEach((rate, i) => {
+    let feeAllocated = 0;
+    const last = rates.length - 1;
+    const afterDiscount = rates.map((rate, i) => {
       const gross0 = byRate.get(rate);
       let share = 0;
       if (subtotal > 0) {
-        share = i === rates.length - 1
-          ? discountAmount - allocated
-          : Math.round((discountAmount * gross0) / subtotal);
+        share = i === last ? discountAmount - allocated : Math.round((discountAmount * gross0) / subtotal);
       }
       allocated += share;
-      const gross = gross0 - share;
+      return gross0 - share;
+    });
+    rates.forEach((rate, i) => {
+      let feeShare = 0;
+      if (cardFee) {
+        feeShare = i === last ? cardFee - feeAllocated : itemsTotal > 0 ? Math.round((cardFee * afterDiscount[i]) / itemsTotal) : 0;
+      }
+      feeAllocated += feeShare;
+      const gross = afterDiscount[i] + feeShare;
       const tax = Math.round((gross * rate) / (100 + rate));
       taxes.push({ rate, gross, tax, net: gross - tax });
     });
     const taxTotal = taxes.reduce((s, t) => s + t.tax, 0);
-    return { subtotal, discountAmount, total, taxes, taxTotal };
+    return { subtotal, discountAmount, fee: cardFee, total, taxes, taxTotal };
   }
 
   function formatMoney(cents, symbol) {
@@ -57,13 +70,24 @@
     return (neg ? '-' : '') + (symbol || '') + s;
   }
 
-  // "12.50" -> 1250. Returns NaN for bad input.
-  function parseMoney(text) {
-    if (typeof text === 'number') return Math.round(text * 100);
-    const t = String(text || '').replace(/[^0-9.\-]/g, '');
-    if (t === '' || t === '-' || t === '.') return NaN;
-    return Math.round(parseFloat(t) * 100);
+  // "12,5" or "12.5" -> 12.5. Phones set to Finnish type a comma for the decimal point.
+  // When there is a dot as well, commas group thousands ("1,250.50"). Spaces and a
+  // currency sign are ignored. Returns NaN for bad input.
+  function parseNumber(text) {
+    if (typeof text === 'number') return text;
+    let t = String(text == null ? '' : text).replace(/[\s\u00a0\u202f]/g, '');
+    t = t.includes('.') ? t.replace(/,/g, '') : t.replace(/,/g, '.');
+    t = t.replace(/[^0-9.\-]/g, '');
+    if (!/^-?(\d+\.?\d*|\.\d+)$/.test(t)) return NaN;
+    return parseFloat(t);
   }
 
-  return { lineTotal, computeTotals, formatMoney, parseMoney };
+  // "12.50" or "12,50" -> 1250. Returns NaN for bad input.
+  function parseMoney(text) {
+    if (typeof text === 'number') return Math.round(text * 100);
+    const n = parseNumber(text);
+    return Number.isFinite(n) ? Math.round(n * 100) : NaN;
+  }
+
+  return { lineTotal, computeTotals, formatMoney, parseMoney, parseNumber };
 });

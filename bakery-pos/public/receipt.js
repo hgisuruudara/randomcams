@@ -107,6 +107,7 @@
       const label = 'Discount' + (sale.discount_type === 'percent' ? ` ${sale.discount_value}%` : '') + (sale.discount_note ? ` (${sale.discount_note})` : '');
       push('lr', { left: label, right: '-' + m(sale.discount_amount) });
     }
+    if (sale.card_fee) push('lr', { left: 'Card fee', right: m(sale.card_fee) });
     // The paper saver says "VAT 14% included" on its own line, so the total line stays short.
     push('lr', { left: (settings.total_label || 'Total') + (showTax && !compact ? ` (incl ${taxName})` : ''), right: m(sale.total) });
     const method = (sale.payment_method || '').toUpperCase();

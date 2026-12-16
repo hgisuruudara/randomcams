@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const { exec, execFile } = require('node:child_process');
 const { open, tx, isSqliteFile } = require('./db');
 const { toCsv, toXlsx } = require('./export');
-const { computeTotals } = require('../public/shared/calc.js');
+const { computeTotals, formatMoney } = require('../public/shared/calc.js');
 const V = require('./validate');
 
 const ROOT = path.join(__dirname, '..');
@@ -144,6 +144,17 @@ function salesWithLines(rows) {
 // ---------- sales ----------
 const METHODS = ['cash', 'card', 'mobile'];
 
+// The most a card payment fee can be, in cents.
+const CARD_FEE_MAX = 500;
+// The card fee on a sale is the fee the payment screen showed, so the receipt matches
+// what the card reader took, even if the owner changed the fee meanwhile. Only card
+// payments have one. An older copy of the app sends none.
+function cardFeeFor(method, input) {
+  const fee = input === undefined || input === null ? 0 : V.int(input, 'card_fee', 'Card fee', { min: 0 });
+  if (fee > CARD_FEE_MAX) V.fail('card_fee', `The card fee can be at most ${formatMoney(CARD_FEE_MAX, '')}.`);
+  if (fee && method !== 'card') V.fail('card_fee', 'The card fee is only for card payments.');
+  return fee;
+}
 function vatOn() {
   const r = db.prepare("SELECT value FROM settings WHERE key = 'vat_on'").get();
   return !!r && r.value === '1';
@@ -254,7 +265,8 @@ function createSale(body, sess) {
       : V.money(d.value, 'discount', 'Discount amount', { min: 1, max: subtotal });
     discount = { type, value, note: V.str(d.note, 'discount', 'Discount note', { max: 120 }) };
   }
-  const totals = computeTotals(lines, discount);
+  const cardFee = cardFeeFor(method, body.card_fee);
+  const totals = computeTotals(lines, discount, cardFee);
   let tendered = null;
   if (method === 'cash' && body.tendered !== undefined && body.tendered !== null) {
     tendered = V.money(body.tendered, 'tendered', 'Cash received');
@@ -284,13 +296,13 @@ function createSale(body, sess) {
 
     db.prepare(`INSERT INTO sales (id, invoice_no, day_id, order_no, order_label, created_at, staff_name, device_id, reg_no,
       customer_name, subtotal, discount_type, discount_value, discount_amount, discount_note, total, tax_total, taxes,
-      payment_method, tendered, change_given, status, offline)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`).run(
+      payment_method, tendered, change_given, status, offline, card_fee)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`).run(
       id, invoiceNo, day.id, orderNo, label, createdAt, sess.staff_name, sess.device_id, sess.reg_no,
       customer || null,
       totals.subtotal, discount ? discount.type : null, discount ? discount.value : null,
       totals.discountAmount, discount ? discount.note : null, totals.total, totals.taxTotal,
-      JSON.stringify(totals.taxes), method, tendered, change, offline ? 1 : 0);
+      JSON.stringify(totals.taxes), method, tendered, change, offline ? 1 : 0, totals.fee);
 
     const ins = db.prepare(`INSERT INTO sale_lines (sale_id, kind, ref_id, name, qty, unit_price, addons, note, free, line_total, tax_rate, components, category)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -307,18 +319,59 @@ function createSale(body, sess) {
 }
 
 // ---------- reports ----------
-function daysInRange(from, to) {
-  return db.prepare('SELECT * FROM days WHERE business_date >= ? AND business_date <= ? ORDER BY business_date, id').all(from, to);
+// Sales are stored with a UTC time (ISO). The shop counts days in local time,
+// so a date range runs from local midnight at the start of `from` to local
+// midnight after `to`.
+function localMidnight(dateStr, addDays = 0) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const t = new Date(2000, 0, 1);
+  t.setFullYear(y, m - 1, d + addDays);
+  t.setHours(0, 0, 0, 0);
+  return t.toISOString();
 }
-function summarize(dayIds) {
+function localRange(from, to) {
+  return [localMidnight(from), localMidnight(to, 1)];
+}
+function saleDate(iso) {
+  return localDate(new Date(iso));
+}
+// Which sales a summary covers. A day report covers the sales of one selling day.
+// Reports by date cover the sales made between two dates, whichever selling day
+// they went into: a day that was left open for a week still shows each sale on
+// the date it was made.
+function daysScope(dayIds) {
+  const ph = dayIds.map(() => '?').join(',');
+  return {
+    none: !dayIds.length,
+    sales: (a = '') => ({ sql: `${a}day_id IN (${ph})`, args: dayIds }),
+    costs: { sql: `day_id IN (${ph})`, args: dayIds },
+  };
+}
+function datesScope(from, to, eventId) {
+  const [start, end] = localRange(from, to);
+  // eventId: undefined for every event, null for sales with no event.
+  const ev = eventId === undefined ? '' : ' AND day_id IN (SELECT id FROM days WHERE event_id IS ?)';
+  const evArgs = eventId === undefined ? [] : [eventId];
+  return {
+    none: false,
+    sales: (a = '') => ({ sql: `${a}created_at >= ? AND ${a}created_at < ?` + ev.replace('day_id', `${a}day_id`), args: [start, end, ...evArgs] }),
+    // Costs from older tills may have no time: those go by their selling day's date.
+    costs: {
+      sql: `(CASE WHEN created_at IS NOT NULL THEN created_at >= ? AND created_at < ?
+        ELSE day_id IN (SELECT id FROM days WHERE business_date >= ? AND business_date <= ?) END)` + ev,
+      args: [start, end, from, to, ...evArgs],
+    },
+  };
+}
+function summarize(scope) {
   const empty = {
     orders: 0, total: 0, by_method: { cash: 0, card: 0, mobile: 0 }, count_by_method: { cash: 0, card: 0, mobile: 0 },
     refunds: 0, refund_total: 0, refund_by_method: { cash: 0, card: 0, mobile: 0 }, discounts: 0, tax_total: 0,
-    taxes: [], best: [], average: 0, costs: 0,
+    taxes: [], best: [], average: 0, costs: 0, card_fees: 0, card_fee_count: 0,
   };
-  if (!dayIds.length) return empty;
-  const ph = dayIds.map(() => '?').join(',');
-  const sales = db.prepare(`SELECT id, total, payment_method, refunded, discount_amount, tax_total, taxes FROM sales WHERE day_id IN (${ph})`).all(...dayIds);
+  if (scope.none) return empty;
+  const w = scope.sales();
+  const sales = db.prepare(`SELECT id, total, payment_method, refunded, discount_amount, tax_total, taxes, card_fee FROM sales WHERE ${w.sql}`).all(...w.args);
   const r = empty;
   const taxMap = new Map();
   for (const s of sales) {
@@ -328,6 +381,7 @@ function summarize(dayIds) {
       continue;
     }
     r.orders += 1; r.total += s.total; r.discounts += s.discount_amount; r.tax_total += s.tax_total;
+    if (s.card_fee) { r.card_fees += s.card_fee; r.card_fee_count += 1; }
     r.by_method[s.payment_method] = (r.by_method[s.payment_method] || 0) + s.total;
     r.count_by_method[s.payment_method] = (r.count_by_method[s.payment_method] || 0) + 1;
     for (const t of J(s.taxes, [])) {
@@ -339,11 +393,12 @@ function summarize(dayIds) {
   }
   r.taxes = [...taxMap.values()].sort((a, b) => b.rate - a.rate);
   r.average = r.orders ? Math.round(r.total / r.orders) : 0;
+  const ws = scope.sales('s.');
   r.best = db.prepare(`SELECT l.kind, l.ref_id, l.name, SUM(l.qty) AS qty, SUM(l.line_total) AS amount
     FROM sale_lines l JOIN sales s ON s.id = l.sale_id
-    WHERE s.day_id IN (${ph}) AND s.refunded = 0
-    GROUP BY l.kind, l.name ORDER BY qty DESC, amount DESC LIMIT 15`).all(...dayIds);
-  r.costs = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS c FROM costs WHERE day_id IN (${ph})`).get(...dayIds).c;
+    WHERE ${ws.sql} AND s.refunded = 0
+    GROUP BY l.kind, l.name ORDER BY qty DESC, amount DESC LIMIT 15`).all(...ws.args);
+  r.costs = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS c FROM costs WHERE ${scope.costs.sql}`).get(...scope.costs.args).c;
   return r;
 }
 function expectedCash(day) {
@@ -353,12 +408,17 @@ function expectedCash(day) {
 function dayReport(day) {
   if (!day) return null;
   const ev = day.event_id ? db.prepare('SELECT * FROM events WHERE id = ?').get(day.event_id) : null;
+  const span = db.prepare('SELECT MIN(created_at) AS first, MAX(created_at) AS last FROM sales WHERE day_id = ?').get(day.id);
   return {
     day: { ...day, leftovers: J(day.leftovers, null) },
     event: ev || null,
-    summary: summarize([day.id]),
+    summary: summarize(daysScope([day.id])),
     expected_cash: expectedCash(day),
     costs: db.prepare('SELECT * FROM costs WHERE day_id = ? ORDER BY id').all(day.id),
+    // The local dates of the first and last sale, so the screens can say when
+    // a day was left open past its date.
+    first_sale_date: span.first ? saleDate(span.first) : null,
+    last_sale_date: span.last ? saleDate(span.last) : null,
   };
 }
 function weekKey(dateStr) {
@@ -368,37 +428,52 @@ function weekKey(dateStr) {
   d.setDate(d.getDate() - day);
   return localDate(d);
 }
+// Costs in a date range with the local date each one counts on.
+function costsInRange(scope) {
+  return db.prepare(`SELECT c.amount, c.created_at, d.business_date, d.event_id FROM costs c JOIN days d ON d.id = c.day_id
+    WHERE ${scope.costs.sql.replace(/\b(created_at|day_id)\b/g, 'c.$1')}`).all(...scope.costs.args)
+    .map((c) => ({ ...c, date: c.created_at ? saleDate(c.created_at) : c.business_date }));
+}
 function periodReport(from, to, group) {
-  const days = daysInRange(from, to);
+  const scope = datesScope(from, to);
+  const keyOf = (date) => (group === 'month' ? date.slice(0, 7) : group === 'week' ? weekKey(date) : date);
   const buckets = new Map();
-  for (const d of days) {
-    const key = group === 'month' ? d.business_date.slice(0, 7) : group === 'week' ? weekKey(d.business_date) : d.business_date;
-    if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push(d.id);
+  const bucket = (key) => {
+    if (!buckets.has(key)) buckets.set(key, { period: key, dates: new Set(), orders: 0, total: 0, cash: 0, card: 0, mobile: 0, refunds: 0, tax: 0, costs: 0 });
+    return buckets.get(key);
+  };
+  const w = scope.sales();
+  for (const s of db.prepare(`SELECT created_at, total, payment_method, refunded, tax_total FROM sales WHERE ${w.sql}`).all(...w.args)) {
+    const date = saleDate(s.created_at);
+    const b = bucket(keyOf(date));
+    b.dates.add(date);
+    if (s.refunded) { b.refunds += s.total; continue; }
+    b.orders += 1; b.total += s.total; b.tax += s.tax_total;
+    b[s.payment_method] = (b[s.payment_method] || 0) + s.total;
   }
-  const rows = [...buckets.entries()].map(([key, ids]) => {
-    const s = summarize(ids);
-    return { period: key, days: ids.length, orders: s.orders, total: s.total, cash: s.by_method.cash, card: s.by_method.card,
-      mobile: s.by_method.mobile, refunds: s.refund_total, tax: s.tax_total, costs: s.costs };
-  });
-  return { from, to, group, rows, summary: summarize(days.map((d) => d.id)) };
+  for (const c of costsInRange(scope)) bucket(keyOf(c.date)).costs += c.amount;
+  // days: the number of dates in the period with at least one sale.
+  const rows = [...buckets.values()].sort((a, b) => (a.period < b.period ? -1 : a.period > b.period ? 1 : 0))
+    .map(({ dates, ...r }) => ({ ...r, days: dates.size }));
+  return { from, to, group, rows, summary: summarize(scope) };
 }
 function eventsReport(from, to) {
-  const days = daysInRange(from, to);
+  const all = datesScope(from, to);
+  const w = all.sales('s.');
   const evs = new Map();
-  for (const d of days) {
-    const k = d.event_id || 0;
-    if (!evs.has(k)) evs.set(k, []);
-    evs.get(k).push(d);
+  const entry = (eid) => { if (!evs.has(eid)) evs.set(eid, new Set()); return evs.get(eid); };
+  for (const s of db.prepare(`SELECT s.created_at, d.event_id FROM sales s JOIN days d ON d.id = s.day_id WHERE ${w.sql}`).all(...w.args)) {
+    entry(s.event_id || 0).add(saleDate(s.created_at));
   }
-  return [...evs.entries()].map(([eid, ds]) => {
+  for (const c of costsInRange(all)) entry(c.event_id || 0);
+  return [...evs.entries()].map(([eid, dates]) => {
     const ev = eid ? db.prepare('SELECT * FROM events WHERE id = ?').get(eid) : null;
-    const s = summarize(ds.map((d) => d.id));
+    const s = summarize(datesScope(from, to, eid || null));
     const takingsExTax = s.total - s.tax_total;
     return {
       event_id: eid || null, name: ev ? ev.name : 'No event', location: ev ? ev.location : '',
-      days: ds.length, orders: s.orders, total: s.total, tax: s.tax_total, costs: s.costs,
-      profit: takingsExTax - s.costs, average_per_day: ds.length ? Math.round(s.total / ds.length) : 0,
+      days: dates.size, orders: s.orders, total: s.total, tax: s.tax_total, costs: s.costs,
+      profit: takingsExTax - s.costs, average_per_day: dates.size ? Math.round(s.total / dates.size) : 0,
     };
   }).sort((a, b) => b.total - a.total);
 }
@@ -996,6 +1071,12 @@ const SETTING_RULES = {
     return t;
   },
   vat_on: (v) => (V.bool(v === '1' ? true : v === '0' ? false : v, 'vat_on', 'Add VAT') ? '1' : '0'),
+  card_fee_on: (v) => (V.bool(v === '1' ? true : v === '0' ? false : v, 'card_fee_on', 'Card fee') ? '1' : '0'),
+  card_fee: (v) => {
+    const c = V.int(v, 'card_fee', 'Card fee', { min: 0 });
+    if (c > CARD_FEE_MAX) V.fail('card_fee', `The card fee can be at most ${formatMoney(CARD_FEE_MAX, '')}.`);
+    return String(c);
+  },
   sound_new_order: (v) => (V.bool(v === '1' ? true : v === '0' ? false : v, 'sound_new_order', 'Sound') ? '1' : '0'),
 };
 route('PUT', /^\/api\/settings$/, async ({ req, sess }) => {
@@ -1414,7 +1495,10 @@ route('GET', /^\/api\/sales$/, ({ url }) => {
     const from = queryDate(q, 'from', localDate());
     const to = queryDate(q, 'to', from);
     checkRange(from, to);
-    rows = db.prepare('SELECT s.* FROM sales s JOIN days d ON d.id = s.day_id WHERE d.business_date >= ? AND d.business_date <= ? ORDER BY s.created_at DESC LIMIT 2000').all(from, to);
+    // By the time each sale was made, so a selling day left open past midnight
+    // does not hide today's sales under the day it was opened.
+    const [start, end] = localRange(from, to);
+    rows = db.prepare('SELECT * FROM sales WHERE created_at >= ? AND created_at < ? ORDER BY created_at DESC LIMIT 2000').all(start, end);
   }
   return salesWithLines(rows);
 });
@@ -1572,18 +1656,19 @@ route('GET', /^\/api\/reports\/events$/, ({ url }) => {
 
 // ---- export ----
 function exportRows(from, to) {
-  const sales = db.prepare(`SELECT s.*, d.business_date, e.name AS event_name FROM sales s JOIN days d ON d.id = s.day_id
-    LEFT JOIN events e ON e.id = d.event_id WHERE d.business_date >= ? AND d.business_date <= ? ORDER BY s.created_at`).all(from, to);
+  const [start, end] = localRange(from, to);
+  const sales = db.prepare(`SELECT s.*, e.name AS event_name FROM sales s JOIN days d ON d.id = s.day_id
+    LEFT JOIN events e ON e.id = d.event_id WHERE s.created_at >= ? AND s.created_at < ? ORDER BY s.created_at`).all(start, end);
   const c = (v) => (v == null ? null : v / 100);
-  const salesHeaders = ['Business date', 'Event', 'Invoice no', 'Order no', 'Offline label', 'Time', 'Taken by', 'Register', 'Customer',
-    'Subtotal', 'Discount', 'Discount note', 'Total', 'Tax', 'Payment', 'Cash given', 'Change', 'Status', 'Refunded', 'Refund reason', 'Taken offline', 'Sale id'];
-  const salesRows = sales.map((s) => [s.business_date, s.event_name || '', s.invoice_no, s.order_no, s.order_label || '', new Date(s.created_at).toLocaleString(),
-    s.staff_name, s.reg_no, s.customer_name || '', c(s.subtotal), c(s.discount_amount), s.discount_note || '', c(s.total), c(s.tax_total),
+  const salesHeaders = ['Date', 'Event', 'Invoice no', 'Order no', 'Offline label', 'Time', 'Taken by', 'Register', 'Customer',
+    'Subtotal', 'Discount', 'Discount note', 'Card fee', 'Total', 'Tax', 'Payment', 'Cash given', 'Change', 'Status', 'Refunded', 'Refund reason', 'Taken offline', 'Sale id'];
+  const salesRows = sales.map((s) => [saleDate(s.created_at), s.event_name || '', s.invoice_no, s.order_no, s.order_label || '', localTime(new Date(s.created_at)),
+    s.staff_name, s.reg_no, s.customer_name || '', c(s.subtotal), c(s.discount_amount), s.discount_note || '', c(s.card_fee || 0), c(s.total), c(s.tax_total),
     s.payment_method, c(s.tendered), c(s.change_given), s.status, s.refunded ? 'yes' : 'no', s.refund_reason || '', s.offline ? 'yes' : 'no', s.id]);
-  const lines = db.prepare(`SELECT l.*, s.invoice_no, s.order_no, s.refunded, d.business_date FROM sale_lines l JOIN sales s ON s.id = l.sale_id
-    JOIN days d ON d.id = s.day_id WHERE d.business_date >= ? AND d.business_date <= ? ORDER BY s.created_at, l.id`).all(from, to);
-  const lineHeaders = ['Business date', 'Invoice no', 'Order no', 'Type', 'Item', 'Category', 'Qty', 'Unit price', 'Add-ons', 'Note', 'Free', 'Line total', 'Tax rate %', 'Refunded'];
-  const lineRows = lines.map((l) => [l.business_date, l.invoice_no, l.order_no, l.kind, l.name, l.category || '', l.qty, c(l.unit_price),
+  const lines = db.prepare(`SELECT l.*, s.invoice_no, s.order_no, s.refunded, s.created_at FROM sale_lines l JOIN sales s ON s.id = l.sale_id
+    WHERE s.created_at >= ? AND s.created_at < ? ORDER BY s.created_at, l.id`).all(start, end);
+  const lineHeaders = ['Date', 'Invoice no', 'Order no', 'Type', 'Item', 'Category', 'Qty', 'Unit price', 'Add-ons', 'Note', 'Free', 'Line total', 'Tax rate %', 'Refunded'];
+  const lineRows = lines.map((l) => [saleDate(l.created_at), l.invoice_no, l.order_no, l.kind, l.name, l.category || '', l.qty, c(l.unit_price),
     J(l.addons, []).map((a) => a.name).join('; '), l.note || '', l.free ? 'yes' : 'no', c(l.line_total), l.tax_rate, l.refunded ? 'yes' : 'no']);
   const taxMap = new Map();
   for (const s of sales) {

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { exec, execFile } = require('node:child_process');
+const { exec, execFile, spawn } = require('node:child_process');
 const { open, tx, isSqliteFile } = require('./db');
 const { toCsv, toXlsx } = require('./export');
 const { computeTotals, formatMoney } = require('../public/shared/calc.js');
@@ -1000,6 +1000,25 @@ route('POST', /^\/api\/join-code$/, ({ sess }) => {
   return { join_code: code };
 });
 
+// The till runs the server code it loaded when it started, but sends the screens
+// fresh from disk. After new files are copied in, the two can differ until the
+// till restarts, so the app asks for a restart when this code changed on disk.
+const CODE_FILES = ['server/server.js', 'server/db.js', 'server/validate.js', 'server/export.js', 'public/shared/calc.js'].map((f) => path.join(ROOT, f));
+function codeStamp() {
+  const h = crypto.createHash('sha1');
+  for (const f of CODE_FILES) {
+    try { h.update(fs.readFileSync(f)); } catch (_) { h.update('missing ' + f); }
+  }
+  return h.digest('hex');
+}
+const CODE_AT_START = codeStamp();
+const STARTED_AT = nowIso();
+let codeCheck = { at: 0, changed: false };
+function codeChanged() {
+  if (Date.now() - codeCheck.at > 5000) codeCheck = { at: Date.now(), changed: codeStamp() !== CODE_AT_START };
+  return codeCheck.changed;
+}
+
 function bootstrap(sess) {
   const s = { ...getSettings() };
   if (sess.role !== 'owner') delete s.join_code;
@@ -1015,6 +1034,7 @@ function bootstrap(sess) {
     day: currentDay(),
     lan: lanAddresses().map((a) => `http://${a}:${PORT}`),
     laptop: { windows: process.platform === 'win32' },
+    server: { started_at: STARTED_AT, code_changed: codeChanged(), restart_error: restartError },
     server_time: nowIso(),
   };
 }
@@ -1707,6 +1727,55 @@ route('GET', /^\/api\/export\.(csv|xlsx)$/, ({ url, res, m }) => {
   return undefined;
 }, { raw: true });
 
+// ---- restart after an update ----
+// Starts a new copy of the till with the files on disk. The new copy loads the code and
+// opens the database first; only when it says it is ready does this copy stop, and the
+// new one takes over the port. If the new copy fails to start, this one keeps running.
+let restarting = false;
+let restartError = null;
+route('POST', /^\/api\/restart$/, ({ sess }) => {
+  requireOwner(sess);
+  if (restarting) return { ok: true, already: true };
+  restarting = true;
+  restartError = null;
+  setTimeout(restartSelf, 200);
+  return { ok: true };
+});
+function restartSelf() {
+  const args = [path.join(__dirname, 'server.js'), ...process.argv.slice(2).filter((a) => a !== '--open' && a !== '--restarted'), '--restarted'];
+  let out = 'ignore';
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); out = fs.openSync(path.join(DATA_DIR, 'server.log'), 'a'); } catch (_) { /* no log file */ }
+  const failed = (why) => {
+    if (!restarting) return;
+    restarting = false;
+    restartError = why;
+    console.error(`Restart failed: ${why}. The till keeps running the version it started with.`);
+  };
+  let child;
+  try {
+    child = spawn(process.execPath, args, { cwd: ROOT, detached: true, stdio: ['ignore', out, out, 'ipc'], windowsHide: true, env: process.env });
+  } catch (e) {
+    failed(e.message);
+    return;
+  } finally {
+    // The new copy has its own handle to the log file now.
+    if (typeof out === 'number') { try { fs.closeSync(out); } catch (_) { /* closed */ } }
+  }
+  const timer = setTimeout(() => { failed('the new copy did not start within 30 seconds'); try { child.kill(); } catch (_) { /* gone */ } }, 30000);
+  child.on('error', (e) => { clearTimeout(timer); failed(e.message); });
+  child.on('exit', (code) => { clearTimeout(timer); failed(`the new copy stopped (exit code ${code})`); });
+  child.on('message', (m) => {
+    if (m !== 'ready' || !restarting) return;
+    clearTimeout(timer);
+    child.removeAllListeners('exit');
+    child.unref();
+    console.log(`Restarting with the files on disk (new process ${child.pid}).`);
+    server.close();
+    for (const c of clients) { try { c.end(); } catch (_) { /* closed */ } }
+    shutdown();
+  });
+}
+
 // ---- backup / restore ----
 route('POST', /^\/api\/backup$/, ({ sess }) => { requireOwner(sess); return backupNow('manual'); });
 route('GET', /^\/api\/backups$/, ({ sess }) => {
@@ -1814,6 +1883,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Started by a restart from the app: tell the old copy that this one is ready, then
+// wait for it to free the port.
+const RESTARTED = process.argv.includes('--restarted');
+if (RESTARTED && process.send) {
+  // Close the channel only once the message is written, so it is not lost on Windows.
+  try { process.send('ready', () => { try { process.disconnect(); } catch (_) { /* closed */ } }); } catch (_) { /* the old copy is gone */ }
+}
+let listenTries = 0;
 server.listen(PORT, '0.0.0.0', () => {
   const urls = lanAddresses().map((a) => `http://${a}:${PORT}`);
   console.log('');
@@ -1830,6 +1907,10 @@ server.listen(PORT, '0.0.0.0', () => {
   }
 });
 server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE' && RESTARTED && listenTries++ < 80) {
+    setTimeout(() => server.listen(PORT, '0.0.0.0'), 250);
+    return;
+  }
   if (e.code === 'EADDRINUSE') {
     console.error(`Port ${PORT} is already in use. The till may already be running: open http://localhost:${PORT}`);
     process.exit(1);

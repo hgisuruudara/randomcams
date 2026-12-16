@@ -261,3 +261,8 @@ details summary { cursor: pointer; min-height: 44px; display: flex; align-items:
 .print-preview .paper canvas { box-shadow: none; max-width: 100%; }
 /* PIN boxes show dots without being password boxes, so browsers do not suggest passwords */
 .pin-input { -webkit-text-security: disc; text-security: disc; letter-spacing: .25em; }
+/* Update bar: the laptop needs a restart to finish an update */
+.topbar.has-update { flex-wrap: wrap; }
+.update-bar { flex: 1 0 100%; display: flex; gap: 10px; align-items: center; background: var(--warn-soft); color: var(--warn); border: var(--border-w) solid var(--warn); border-radius: var(--radius); padding: 6px 10px; font-size: .9em; }
+.update-bar > span { flex: 1; min-width: 0; }
+.update-bar > .btn { flex: none; }

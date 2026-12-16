@@ -166,7 +166,12 @@
     setOnline(true);
     if (res.status === 401 && !opts.noAuthRedirect) { signOutLocal('Please sign in again.'); }
     if (!res.ok) {
-      const err = new Error((data && data.error) || `Error ${res.status}`);
+      let msg = (data && data.error) || `Error ${res.status}`;
+      // A till still running the version from before an update does not know new settings.
+      if (res.status === 400 && /^Unknown setting/.test(msg) && tillUpdateState()) {
+        msg = 'The laptop has not loaded the update yet, so this cannot be saved. Restart the till first, as the orange bar at the top says.';
+      }
+      const err = new Error(msg);
       err.status = res.status;
       err.field = data && data.field;
       throw err;
@@ -717,7 +722,52 @@
     ['order', 'Order'], ['queue', 'Queue'], ['sales', 'Sales'], ['reports', 'Reports'],
     ['menu', 'Menu'], ['day', 'Day'], ['settings', 'Settings'],
   ];
-  let statusEl, mainEl, navEl, titleEl;
+  let statusEl, mainEl, navEl, titleEl, updateEl;
+
+  // The laptop runs the till code it loaded when it started, but sends these screens
+  // fresh from disk. After an update the screens are new at once, while the laptop
+  // needs a restart before the new parts work there.
+  function tillUpdateState() {
+    if (!S.data || !S.online) return null;
+    if (!S.data.server) return 'old'; // a till from before this check
+    return S.data.server.code_changed ? 'changed' : null;
+  }
+  function drawUpdateBar() {
+    if (!updateEl) return;
+    const state = tillUpdateState();
+    if (updateEl.parentNode) updateEl.parentNode.classList.toggle('has-update', !!state);
+    updateEl.classList.toggle('hidden', !state);
+    if (!state) { updateEl.replaceChildren(); return; }
+    const owner = isOwner();
+    updateEl.replaceChildren(
+      h('span', null, state === 'old'
+        ? 'The laptop still runs the till from before the update, so some new settings cannot be saved. To finish the update, double-click Restart Till (Windows).bat in the till folder on the laptop, or restart the laptop.'
+        : owner ? 'The till was updated. Restart it to finish the update.' : 'The till was updated and needs a restart. An owner can restart it from this bar.'),
+      state === 'changed' && owner ? h('button', { class: 'btn small', onclick: restartTill }, 'Restart now') : null);
+  }
+  async function restartTill() {
+    if (!(await confirmBox('Restart the till now?', { ok: 'Restart', danger: false, detail: 'It takes a few seconds. A phone that takes a sale meanwhile keeps it and sends it when the till is back.' }))) return;
+    const before = S.data.server && S.data.server.started_at;
+    try { await api('POST', '/api/restart'); } catch (e) { toast(e.network ? 'No connection to the laptop.' : e.message, 'bad'); return; }
+    toast('Restarting the till...');
+    for (let i = 0; i < 45; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      let d = null;
+      try { d = await api('GET', '/api/bootstrap', undefined, { timeout: 2500 }); } catch (_) { continue; }
+      if (!d || !d.server) continue;
+      if (d.server.started_at !== before) {
+        await loadBoot();
+        refreshView('data');
+        toast(d.server.code_changed ? 'The till restarted, but its files changed again. Restart once more.' : 'The till restarted with the update', 'good');
+        return;
+      }
+      if (d.server.restart_error) {
+        toast(`The till could not restart (${d.server.restart_error}). It is still running the old version. Restart the laptop.`, 'bad');
+        return;
+      }
+    }
+    toast('The till did not restart. Double-click Restart Till (Windows).bat on the laptop, or restart the laptop.', 'bad');
+  }
 
   function renderApp() {
     applyTheme();
@@ -727,8 +777,9 @@
     navEl = h('nav', { class: 'nav' });
     const who = h('button', { class: 'btn small', onclick: switchUser, title: 'Switch person' }, S.data.me.name);
     installBtn = h('button', { class: 'btn small primary hidden', onclick: installApp }, 'Install app');
+    updateEl = h('div', { class: 'update-bar hidden', role: 'status' });
     app.replaceChildren(h('div', { class: 'shell' },
-      h('header', { class: 'topbar' }, h('img', { class: 'brand-mini', src: '/brand/logo-256.webp', alt: '' }), titleEl, statusEl, installBtn, who),
+      h('header', { class: 'topbar' }, h('img', { class: 'brand-mini', src: '/brand/logo-256.webp', alt: '' }), titleEl, statusEl, installBtn, who, updateEl),
       navEl, mainEl));
     drawNav();
     updateStatus();
@@ -744,6 +795,7 @@
   }
   function updateStatus() {
     if (!statusEl) return;
+    drawUpdateBar();
     const waiting = S.outbox.length;
     statusEl.className = 'status ' + (S.online ? 'online' : 'offline');
     statusEl.textContent = S.online ? (waiting ? `Sending ${waiting}` : 'Connected') : (waiting ? `Offline, ${waiting} to send` : 'Offline');

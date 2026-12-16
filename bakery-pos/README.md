@@ -15,6 +15,10 @@ To run the till without installing it, double-click `Start Till (Windows).bat` a
 
 All data is in `data\bakery.db` inside the till folder. Backups go to `data\backups` unless you choose another folder. The server log is `data\server.log`.
 
+## Updating the till
+
+The till server on the laptop runs the program it loaded when it started, but it sends the screens to the browser fresh from the till folder. After you copy in new files or pull an update, the screens change at once while the server keeps the old version until it restarts. The app then shows an orange bar at the top. An owner taps Restart now in that bar, and the till is back in a few seconds with the update. You can also double-click `Restart Till (Windows).bat` in the till folder, or restart the laptop. Sales are saved the moment they are taken, so a restart loses nothing, and a phone that takes a sale during it sends the sale afterwards. A till started before this bar existed cannot restart from the app: use `Restart Till (Windows).bat` or restart the laptop that one time.
+
 ## Open it on a phone
 
 Connect the phone to the same Wi-Fi as the laptop. With no Wi-Fi at a market, turn on the laptop's Mobile hotspot (Settings, Network and internet) and connect the phone to it. Open the address shown under Settings, Open the till on a phone (for example `http://192.168.137.1:8080`), or scan the QR code there. Then add it to the home screen: on Android use the browser menu and "Add to Home screen", on iPhone use Share and "Add to Home Screen".
